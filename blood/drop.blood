@@ -1,0 +1,84 @@
+namespace drop
+
+/// Where a drop is reachable: at the root path (alias mode) or at a slug path.
+@derive(std.Eq)
+pub enum DropAddress {
+    Root,
+    Slug { value: str },
+}
+
+pub fn root_address() -> DropAddress {
+    .Root
+}
+
+pub fn slug_address(value: str) -> DropAddress {
+    .Slug { value: value.clone() }
+}
+
+pub fn DropAddress.path(a: DropAddress) -> str {
+    match a {
+        .Root => "/",
+        .Slug { value } => "/$value",
+    }
+}
+
+/// What a drop serves: file name, MIME type, size, and the bytes to send.
+/// Placeholder until the streaming spike (#20) lands: bytes are held in
+/// memory, where the real thing will stream from disk (ADR 0002) through an
+/// opener handed to each download. Uploads already stay in RAM today.
+pub struct DropContent {
+    pub file_name: str,
+    pub mime_type: str,
+    pub size: u64,
+    pub bytes: Vec<u8>,
+}
+
+/// A single shared resource, reachable until `expires_at`.
+pub struct Drop {
+    pub address: DropAddress,
+    pub file_name: str,
+    pub file_size: u64,
+    pub mime_type: str,
+    pub content: DropContent,
+    pub expires_at: std.time.Timestamp,
+}
+
+pub fn Drop.size_label(d: Drop) -> str {
+    format_bytes(d.file_size)
+}
+
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes == 0u64 {
+        return "0 Bytes"
+    }
+    let (idx, _v) = loop (i: u64 = 0, v: u64 = bytes) {
+        if v < 1024u64 || i >= 3u64 {
+            break (i, v)
+        }
+        continue(i + 1u64, v / 1024u64)
+    }
+    let unit = match idx {
+        0u64 => "Bytes",
+        1u64 => "KB",
+        2u64 => "MB",
+        _ => "GB",
+    }
+    let divisor: u64 = loop (k: u64 = 0, d: u64 = 1u64) {
+        if k >= idx {
+            break d
+        }
+        continue(k + 1u64, d * 1024u64)
+    }
+    let scaled: u64 = (bytes / divisor) * 100u64 + ((bytes % divisor) * 100u64 + divisor / 2u64) / divisor
+    let whole: u64 = scaled / 100u64
+    let frac: u64 = scaled % 100u64
+    if frac == 0u64 {
+        "$whole $unit"
+    } else if frac % 10u64 == 0u64 {
+        "$whole.${frac / 10u64} $unit"
+    } else if frac < 10u64 {
+        "$whole.0$frac $unit"
+    } else {
+        "$whole.$frac $unit"
+    }
+}

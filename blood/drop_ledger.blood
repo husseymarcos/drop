@@ -1,0 +1,91 @@
+namespace drop
+
+/// Why creating a drop can fail: every slug candidate collided.
+@derive(Copy)
+pub enum CreateError {
+    SlugExhausted,
+}
+
+/// The authoritative in-memory record of live drops. Assigns identity
+/// (root or slug address) and expiry, and answers lookups. A drop expires
+/// when `expires_at <= now`; downloading never consumes it.
+///
+/// Keys are drop paths, which come from users, so the map is a seeded
+/// `std.SecureMap`, never the unseeded `std.Map` (hash-flooding).
+///
+/// Sharing: a ledger is plain borrowed state and is not thread-safe by
+/// itself. `create`/`clear` take it mutably; `resolve`/`has_expired`
+/// borrow it. Serve concurrent requests through one
+/// `std.sync.Shared<std.sync.Mutex<DropLedger>>` and hold the lock only
+/// for the lookup or insert, never across network I/O.
+pub struct DropLedger {
+    priv drops: std.SecureMap<str, Drop>,
+}
+
+pub fn DropLedger.new() -> DropLedger needs { std.sys.Random } fails { std.sys.IoError } {
+    DropLedger { drops: std.SecureMap.new()? }
+}
+
+pub fn DropLedger.create(
+    mut l: DropLedger,
+    content: DropContent,
+    duration: std.time.Duration,
+    address: Option<DropAddress>,
+) -> Drop needs { std.sys.Clock, std.sys.Random } fails { CreateError, std.os.Errno } {
+    let addr: DropAddress = match address {
+        .Some(a) => a.clone(),
+        .None => .Slug { value: unique_slug(l)? },
+    }
+    let expires_at: std.time.Timestamp = try {
+        std.time.add(std.sys.Clock.wall(), duration)?
+    } catch {
+        std.Overflow { .. } => std.time.Timestamp { ns: std.i64.MAX },
+    }
+    let drop = Drop {
+        address: addr.clone(),
+        file_name: content.file_name.clone(),
+        file_size: content.size,
+        mime_type: content.mime_type.clone(),
+        content: content.clone(),
+        expires_at,
+    }
+    std.SecureMap.insert(mut l.drops, key_for(addr), drop.clone())
+    drop
+}
+
+pub fn DropLedger.resolve(l: DropLedger, address: DropAddress) -> Option<Drop> needs { std.sys.Clock } {
+    let found: Option<Drop> = std.SecureMap.get_cloned_str(l.drops, key_for(address))
+    match found {
+        .Some(d) => if d.expires_at <= std.sys.Clock.wall() { .None } else { .Some(d) },
+        .None => .None,
+    }
+}
+
+pub fn DropLedger.has_expired(l: DropLedger, address: DropAddress) -> bool needs { std.sys.Clock } {
+    let found = std.SecureMap.get_view_str(l.drops, key_for(address))
+    match found {
+        .Some(d) => d.expires_at <= std.sys.Clock.wall(),
+        .None => false,
+    }
+}
+
+pub fn DropLedger.clear(mut l: DropLedger) {
+    std.SecureMap.clear(mut l.drops)
+}
+
+priv fn key_for(address: DropAddress) -> str {
+    match address {
+        .Root => "root",
+        .Slug { value } => "slug:$value",
+    }
+}
+
+priv fn unique_slug(l: DropLedger) -> str needs { std.sys.Random } fails { CreateError, std.os.Errno } {
+    for _attempt in 0..100u64 {
+        let candidate: str = SlugGenerator.new().next()?
+        if !std.SecureMap.contains_str(l.drops, key_for(.Slug { value: candidate.clone() })) {
+            return candidate
+        }
+    }
+    fail CreateError.SlugExhausted
+}
