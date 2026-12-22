@@ -1,41 +1,88 @@
 import type { DropContent } from '../drop.ts';
+import { mapWithLimit } from './map-with-limit.ts';
 
 export type TarEntry = {
   path: string;
   blob: Blob;
 };
 
+type SizedEntry = TarEntry & { size: number };
+
 const BLOCK = 512;
+const USTAR_PATH_BYTES = 100;
+const BATCH_BYTES = 512 * 1024;
+const CONCURRENT_READS = 16;
+const ASCII_ZERO = 0x30;
 const encoder = new TextEncoder();
+const USTAR_MAGIC = encoder.encode('ustar\u000000');
 
 export function buildTarStream(entries: TarEntry[], name: string): DropContent {
-  const headers = entries.map((entry) => headerBlocks(entry));
-  const size = entries.reduce(
-    (total, entry, index) => total + headers[index]!.length + padded(entry.blob.size),
-    2 * BLOCK,
-  );
+  const modifiedAt = Math.floor(Date.now() / 1000);
+  const sizedEntries = entries.map(({ path, blob }) => ({ path, blob, size: blob.size }));
 
   return {
     fileName: `${name}.tar`,
     mimeType: 'application/x-tar',
-    size,
-    body: () => toStream(tarChunks(entries, headers)),
+    size: sizedEntries.reduce((total, entry) => total + archivedSize(entry), 2 * BLOCK),
+    body: () => toStream(tarChunks(sizedEntries, modifiedAt)),
   };
 }
 
 async function* tarChunks(
-  entries: TarEntry[],
-  headers: Uint8Array[],
+  entries: SizedEntry[],
+  modifiedAt: number,
 ): AsyncGenerator<Uint8Array> {
-  for (const [index, entry] of entries.entries()) {
-    yield headers[index]!;
-    for await (const chunk of entry.blob.stream()) {
-      yield chunk;
+  let batch: SizedEntry[] = [];
+  let batchSize = 0;
+
+  for (const entry of entries) {
+    const size = archivedSize(entry);
+
+    if (batch.length > 0 && batchSize + size > BATCH_BYTES) {
+      yield await packEntries(batch, batchSize, modifiedAt);
+      batch = [];
+      batchSize = 0;
     }
-    const padding = padded(entry.blob.size) - entry.blob.size;
-    if (padding > 0) yield new Uint8Array(padding);
+
+    if (size <= BATCH_BYTES) {
+      batch.push(entry);
+      batchSize += size;
+    }
+    else {
+      yield* streamEntry(entry, modifiedAt);
+    }
   }
+
+  if (batch.length > 0) yield await packEntries(batch, batchSize, modifiedAt);
   yield new Uint8Array(2 * BLOCK);
+}
+
+async function packEntries(
+  entries: SizedEntry[],
+  size: number,
+  modifiedAt: number,
+): Promise<Uint8Array> {
+  const packed = new Uint8Array(size);
+  let offset = 0;
+  const placements = entries.map((entry) => {
+    const header = headerBlocks(entry, modifiedAt);
+    packed.set(header, offset);
+    const contentOffset = offset + header.length;
+    offset = contentOffset + padded(entry.size);
+    return { blob: entry.blob, contentOffset };
+  });
+
+  await mapWithLimit(placements, CONCURRENT_READS, async ({ blob, contentOffset }) => {
+    packed.set(new Uint8Array(await blob.arrayBuffer()), contentOffset);
+  });
+  return packed;
+}
+
+async function* streamEntry(entry: SizedEntry, modifiedAt: number): AsyncGenerator<Uint8Array> {
+  yield headerBlocks(entry, modifiedAt);
+  yield* entry.blob.stream();
+  const padding = padded(entry.size) - entry.size;
+  if (padding > 0) yield new Uint8Array(padding);
 }
 
 function toStream(chunks: AsyncGenerator<Uint8Array>): ReadableStream<Uint8Array> {
@@ -51,41 +98,61 @@ function toStream(chunks: AsyncGenerator<Uint8Array>): ReadableStream<Uint8Array
   });
 }
 
-function headerBlocks(entry: TarEntry): Uint8Array {
+function archivedSize(entry: SizedEntry): number {
+  return headerSize(entry.path) + padded(entry.size);
+}
+
+function headerSize(path: string): number {
+  return Buffer.byteLength(path) <= USTAR_PATH_BYTES
+    ? BLOCK
+    : 2 * BLOCK + padded(paxRecord('path', path).length);
+}
+
+function headerBlocks(entry: SizedEntry, modifiedAt: number): Uint8Array {
   const pathBytes = encoder.encode(entry.path);
-  if (pathBytes.length <= 100) {
-    return ustarHeader(pathBytes, entry.blob.size, '0');
+  if (pathBytes.length <= USTAR_PATH_BYTES) {
+    return ustarHeader(pathBytes, entry.size, '0', modifiedAt);
   }
 
   const record = paxRecord('path', entry.path);
-  const paxHeader = ustarHeader(encoder.encode('././@PaxHeader'), record.length, 'x');
+  const paxHeader = ustarHeader(encoder.encode('././@PaxHeader'), record.length, 'x', modifiedAt);
   const paxBody = new Uint8Array(padded(record.length));
   paxBody.set(record);
-  const fileHeader = ustarHeader(pathBytes.slice(0, 100), entry.blob.size, '0');
+  const truncatedPath = pathBytes.slice(0, USTAR_PATH_BYTES);
+  const fileHeader = ustarHeader(truncatedPath, entry.size, '0', modifiedAt);
   return concat([paxHeader, paxBody, fileHeader]);
 }
 
-function ustarHeader(name: Uint8Array, size: number, type: string): Uint8Array {
+function ustarHeader(
+  name: Uint8Array,
+  size: number,
+  type: string,
+  modifiedAt: number,
+): Uint8Array {
   const header = new Uint8Array(BLOCK);
-  header.set(name.slice(0, 100), 0);
+  header.set(name.slice(0, USTAR_PATH_BYTES), 0);
   writeOctal(header, 100, 8, 0o644);
   writeOctal(header, 108, 8, 0);
   writeOctal(header, 116, 8, 0);
   writeOctal(header, 124, 12, size);
-  writeOctal(header, 136, 12, Math.floor(Date.now() / 1000));
+  writeOctal(header, 136, 12, modifiedAt);
   header.fill(0x20, 148, 156);
   header[156] = type.charCodeAt(0);
-  header.set(encoder.encode('ustar\u000000'), 257);
+  header.set(USTAR_MAGIC, 257);
 
-  const checksum = header.reduce((sum, byte) => sum + byte, 0);
+  let checksum = 0;
+  for (let index = 0; index < BLOCK; index++) checksum += header[index]!;
   writeOctal(header, 148, 7, checksum);
   header[155] = 0x20;
   return header;
 }
 
 function writeOctal(target: Uint8Array, offset: number, width: number, value: number): void {
-  const digits = value.toString(8).padStart(width - 1, '0');
-  target.set(encoder.encode(digits), offset);
+  let remaining = value;
+  for (let index = offset + width - 2; index >= offset; index--) {
+    target[index] = ASCII_ZERO + (remaining % 8);
+    remaining = Math.floor(remaining / 8);
+  }
   target[offset + width - 1] = 0;
 }
 

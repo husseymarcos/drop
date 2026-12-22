@@ -23,6 +23,7 @@ src/
 │   ├── drop-ledger.ts
 │   ├── file-loader.ts
 │   ├── lan-address.ts
+│   ├── map-with-limit.ts
 │   ├── mdns.ts
 │   ├── request-dispatcher.ts
 │   ├── server.ts
@@ -47,7 +48,7 @@ src/
 - **`DropLedger`** — In-memory record of live drops. `create` assigns identity and expiry; `resolve` returns a drop only if it has not expired; `hasExpired` tells an expired drop (410) from an unknown one (404); `clear` drops everything. Slug uniqueness and the clock are injected.
 - **`FileLoader`** — Turns a path into `DropContent` without reading it: files become lazy `Bun.file` blobs, directories become a streamed tar via `buildTarStream`.
 - **`SlugGenerator`** — Two readable words plus a random 8-character token (e.g. `brave-otter-k7m2q9xd`), so links are hard to guess.
-- **`buildTarStream`** — Builds a ustar archive (PAX headers for long paths) as a stream with a precomputed size. See ADR 0002.
+- **`buildTarStream`** — Builds a ustar archive (PAX headers for long paths) as a stream with a precomputed size. Small files are read concurrently and packed into shared chunks; large files stream one at a time. See ADR 0002.
 - **`pickLanAddress`** — Chooses the address that goes in the link: an explicit `--host` IP or interface, otherwise Wi-Fi/Ethernet over VPN, container and link-local adapters.
 
 ### HTTP dispatch + handlers (`src/core/request-dispatcher.ts`, `src/core/handlers/`)
