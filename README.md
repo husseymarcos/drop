@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="brand/drop-icon.png" width="160" alt="Drop icon: a glossy white cloud swallowing a lime green page">
+  <img src="brand/drop-icon.png" width="160" alt="Drop icon: a glossy white cloud eating a lime-green file, on electric blue">
 </p>
 
 <h1 align="center">Drop</h1>
