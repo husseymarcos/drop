@@ -1,0 +1,14 @@
+namespace ifaddrs
+
+test "live list has loopback" {
+    let xs: Vec<Interface> = provide { Host } { list()? }
+    assert xs.len() > 0
+    let found: bool = false
+    for x in xs {
+        if x.loopback && std.sys.Ipv4Addr.text(x.address) == "127.0.0.1" {
+            found = true
+        }
+        dbg("${x.name.clone()} ${std.sys.Ipv4Addr.text(x.address)} loopback=${x.loopback}")
+    }
+    assert found
+}

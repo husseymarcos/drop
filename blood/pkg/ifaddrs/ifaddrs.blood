@@ -1,0 +1,77 @@
+namespace ifaddrs
+
+/// One IPv4 address on a network interface, as reported by `getifaddrs`.
+pub struct Interface {
+    name: str,
+    address: std.sys.Ipv4Addr,
+    loopback: bool,
+}
+
+priv const IFF_LOOPBACK: u32 = 8
+priv const NAME_CAP: u64 = 256
+
+/// Narrow C-ABI bindings to `ifaddrs_shim.c`, which walks `getifaddrs` in C so Blood never
+/// dereferences `struct ifaddrs` or `struct sockaddr` itself (their layouts differ between
+/// Linux and macOS). Wire `provide { ifaddrs.Host }` at a program root or test.
+@target(os: "linux", os: "macos")
+pub shareable extern service Host {
+    priv fn open(mut head: Option<std.ffi.MutPtr<u8>>) -> i32 fails { std.os.Errno } = "drop_ifaddrs_open"
+    priv fn step(node: std.ffi.MutPtr<u8>, mut name: [u8], mut addr: [u8], mut flags: u32, mut code: u32) -> Option<std.ffi.MutPtr<u8>> = "drop_ifaddrs_step"
+    priv fn close(head: std.ffi.MutPtr<u8>) = "drop_ifaddrs_close"
+}
+
+/// Every non-unspecified IPv4 address on the machine, in OS-reported order, with the
+/// interface name and loopback flag the caller needs to pick a LAN address.
+pub fn list() -> Vec<Interface> needs { Host } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux | .MacOs) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let head_opt: Option<std.ffi.MutPtr<u8>> = loop {
+        let ptr: Option<std.ffi.MutPtr<u8>> = Option.None
+        let got: std.os.Attempt<Option<std.ffi.MutPtr<u8>>> = try {
+            let _ = Host.open(mut ptr)?
+            std.os.Attempt.Done { value: ptr }
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code),
+        }
+        if std.os.settle(got)? is .Some(value) {
+            break value
+        }
+    }
+    let .Some(head) = head_opt else {
+        return Vec.new<Interface>()
+    }
+    defer Host.close(head)
+    let out: Vec<Interface> = Vec.new<Interface>()
+    let cursor: Option<std.ffi.MutPtr<u8>> = Option.Some(head)
+    loop {
+        let .Some(node) = cursor else { break }
+        let name_buf: [u8; 256] = [0u8; 256]
+        let addr_buf: [u8; 4] = [0u8; 4]
+        let flags: u32 = 0
+        let code: u32 = 0
+        cursor = Host.step(node, mut name_buf, mut addr_buf, mut flags, mut code)
+        if code == 0 {
+            break
+        }
+        let name_len: u64 = loop (i: u64 = 0) {
+            if i >= NAME_CAP {
+                break i
+            }
+            if name_buf[i] == 0 {
+                break i
+            }
+            continue(i + 1)
+        }
+        let name_opt: Option<str> = try { Option.Some(std.text.from_utf8_slice(name_buf[0..name_len])?) } catch { std.Malformed { .. } => Option.None }
+        match name_opt {
+            .Some(name) => out.push(Interface {
+                name,
+                address: std.sys.Ipv4Addr.from_octets([addr_buf[0], addr_buf[1], addr_buf[2], addr_buf[3]]),
+                loopback: (flags & IFF_LOOPBACK) != 0,
+            }),
+            .None => (),
+        }
+    }
+    out
+}
