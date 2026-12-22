@@ -16,10 +16,11 @@ Base colour: `#5AA9F0` (Drop's existing sky, kept).
 
 | Token | Hex | Role |
 | --- | --- | --- |
-| Base (sky) | `#5AA9F0` | icon background, hero sky, brand moments |
-| Sky deep | `#2F7FD6` | icon gradient foot, borders, focus and drag states; not for body text |
+| Base (sky) | `#5AA9F0` | hero sky, brand moments |
+| Electric | `#0057FE` | icon background |
+| Sky deep | `#2F7FD6` | borders, focus and drag states; not for body text |
 | Deep | `#2769B3` | links and small blue text, surfaces that carry white text |
-| Ink | `#0F1D33` | headings, body text, terminal surfaces, the mascot's eyes and smile |
+| Ink | `#0F1D33` | headings, body text, terminal surfaces |
 | Ink soft | `#52627A` | secondary text on light surfaces |
 | Tint | `#E6F2FD` | chips, badges, soft panels |
 | Accent (lime) | `#D6F86B` | the one accent: primary button fill, highlights on navy; never text on light surfaces |
@@ -28,7 +29,9 @@ Base colour: `#5AA9F0` (Drop's existing sky, kept).
 | Night card | `#16223A` | dark-mode cards |
 | Night text | `#EEF4FF` | dark-mode headings and body |
 | Night text soft | `#A6B5CC` | dark-mode secondary text |
-| Mascot body | `#F1F6FD` | artwork only |
+| Mascot body | `#F7F8FC` | artwork only |
+| Mascot shade | `#BFD1F7` | artwork only |
+| Mascot eyes and mouth | `#05113F` | artwork only |
 
 Contrast (body text needs 4.5:1):
 
@@ -41,6 +44,7 @@ Contrast (body text needs 4.5:1):
 | Ink soft | Tint | 5.46:1 | pass |
 | Accent ink | Accent | 12.68:1 | pass |
 | Accent | Ink | 14.07:1 | pass |
+| White | Electric | 5.53:1 | pass |
 | White | Deep | 5.59:1 | pass |
 | Deep | Tint | 4.92:1 | pass |
 | Alert | white | 5.18:1 | pass |
@@ -53,9 +57,9 @@ On Base, use Ink for text. Status colours are always paired with text.
 
 ## Icon and mascot
 
-- **Mark:** a plump white cloud, front-facing, centred and whole inside the frame. Signature feature: three round puffs, the middle one tallest, over a smooth flat base. Two tall navy oval eyes with white highlights and a tiny calm smile. Background: a vertical gradient from sky to deeper blue. The dark version keeps the same cloud on a navy night sky.
-- **Style:** Character grid.
-- **Files:** `brand/icon-master.png`, `brand/icon-master-dark.png`, `brand/drop-icon.png` (rounded, for the README), exports in `brand/export/`.
+- **Mark:** a glossy, oversized white cloud in three-quarter view, tilted and cropped by the right and bottom edges. Signature feature: a huge open grin eating a lime file with a folded corner. Two wide-set navy bead eyes with white highlights, the near one much larger. Background: electric blue. One version serves light and dark mode.
+- **Style:** Character grid, glossy and oversized.
+- **Files:** `brand/icon-master.png`, `brand/drop-icon.png` (rounded, for the README), exports in `brand/export/`.
 - **Where it appears:** favicon on the site and on every page Drop serves, the site's navigation, the README header.
 - **Where it never appears:** inside error messages, over the QR code, or next to the security limits.
 - **In running text and the terminal:** the plain ☁️ emoji stands in for the mascot.
