@@ -3,6 +3,7 @@ import { DropLedger } from '../../src/core/drop-ledger.ts';
 import { DownloadHandler } from '../../src/core/handlers/download-handler.ts';
 import { UploadHandler } from '../../src/core/handlers/upload-handler.ts';
 import { RequestDispatcher } from '../../src/core/request-dispatcher.ts';
+import { renderTemplate } from '../../src/core/template-renderer.ts';
 
 const createDispatcher = (acceptsUploads: boolean): RequestDispatcher => {
   const ledger = new DropLedger();
@@ -37,6 +38,25 @@ describe('RequestDispatcher', () => {
     expect(script.headers.get('content-type')).toBe('application/javascript; charset=utf-8');
     expect(missing.status).toBe(404);
     expect(unsupported.status).toBe(404);
+  });
+
+  it('serves the brand favicon that every page links to', async () => {
+    const dispatcher = createDispatcher(true);
+
+    const favicon = await dispatcher.dispatch(new Request('http://localhost/_/favicon.svg'));
+    const pages = [
+      renderTemplate('root', {}),
+      renderTemplate('download', {}),
+      renderTemplate('expired', {}),
+      renderTemplate('not-found', {}),
+    ];
+
+    expect(favicon.status).toBe(200);
+    expect(favicon.headers.get('content-type')).toBe('image/svg+xml');
+    expect(await favicon.text()).toContain('<svg');
+    for (const page of pages) {
+      expect(page).toContain('<link rel="icon" href="/_/favicon.svg" type="image/svg+xml" />');
+    }
   });
 
   it('keeps the upload path closed unless receive mode is on', async () => {

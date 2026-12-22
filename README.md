@@ -1,4 +1,8 @@
-# Drop
+<p align="center">
+  <img src="brand/drop-icon.png" width="160" alt="Drop icon: a smiling white cloud on a sky-blue background">
+</p>
+
+<h1 align="center">Drop</h1>
 
 [![CI](https://github.com/husseymarcos/drop/actions/workflows/ci.yml/badge.svg)](https://github.com/husseymarcos/drop/actions/workflows/ci.yml)
 [![npm version](https://img.shields.io/npm/v/@husseymarcos/drop.svg)](https://www.npmjs.com/package/@husseymarcos/drop)
