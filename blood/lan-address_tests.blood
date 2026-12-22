@@ -1,0 +1,78 @@
+namespace drop
+
+priv fn iface(name: str, address: str, loopback: bool) -> ifaddrs.Interface fails { std.Malformed } {
+    ifaddrs.Interface {
+        name: name.clone(),
+        address: std.sys.Ipv4Addr.parse(address)?,
+        loopback,
+    }
+}
+
+test "prefers the Wi-Fi/Ethernet address over a VPN tunnel listed first" {
+    let xs: Vec<ifaddrs.Interface> = [
+        iface("lo0", "127.0.0.1", true)?,
+        iface("utun4", "100.101.102.103", false)?,
+        iface("en0", "192.168.1.15", false)?,
+    ]
+    assert pick_lan_address(xs, Option.None)? == "192.168.1.15"
+}
+
+test "skips link-local and container bridge addresses" {
+    let xs: Vec<ifaddrs.Interface> = [
+        iface("bridge100", "192.168.64.1", false)?,
+        iface("en5", "169.254.10.2", false)?,
+        iface("eth0", "10.0.0.42", false)?,
+    ]
+    assert pick_lan_address(xs, Option.None)? == "10.0.0.42"
+}
+
+test "uses the named interface when one is requested" {
+    let xs: Vec<ifaddrs.Interface> = [
+        iface("en0", "192.168.1.15", false)?,
+        iface("en7", "10.1.2.3", false)?,
+    ]
+    assert pick_lan_address(xs, Option.Some("en7"))? == "10.1.2.3"
+}
+
+test "empty preference auto-selects" {
+    let xs: Vec<ifaddrs.Interface> = [iface("en0", "192.168.1.15", false)?]
+    assert pick_lan_address(xs, Option.Some(""))? == "192.168.1.15"
+}
+
+test "uses an explicit IPv4 address as given" {
+    let xs: Vec<ifaddrs.Interface> = Vec.new<ifaddrs.Interface>()
+    assert pick_lan_address(xs, Option.Some("192.168.50.9"))? == "192.168.50.9"
+}
+
+test "names the available interfaces when the requested one is unknown" {
+    let xs: Vec<ifaddrs.Interface> = [iface("en0", "192.168.1.15", false)?]
+    let message: str = try { pick_lan_address(xs, Option.Some("wlan9"))? } catch { PickError { message } => message }
+    assert message == "No IPv4 address on interface \"wlan9\". Available: en0 (192.168.1.15)"
+}
+
+test "names none when no interface is available" {
+    let xs: Vec<ifaddrs.Interface> = Vec.new<ifaddrs.Interface>()
+    let message: str = try { pick_lan_address(xs, Option.Some("en9"))? } catch { PickError { message } => message }
+    assert message == "No IPv4 address on interface \"en9\". Available: none"
+}
+
+test "live pick is a listed LAN address" {
+    let xs: Vec<ifaddrs.Interface> = provide { ifaddrs.Host } { ifaddrs.list()? }
+    let picked: str = pick_lan_address(xs, Option.None)?
+    dbg("picked=$picked")
+    if picked == "localhost" {
+        return
+    }
+    let found: bool = false
+    for x in xs {
+        if !x.loopback && std.sys.Ipv4Addr.text(x.address) == picked {
+            found = true
+        }
+    }
+    assert found
+}
+
+test "falls back to localhost when nothing is reachable" {
+    let xs: Vec<ifaddrs.Interface> = [iface("lo0", "127.0.0.1", true)?]
+    assert pick_lan_address(xs, Option.None)? == "localhost"
+}
