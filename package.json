@@ -26,6 +26,10 @@
   "bin": {
     "drop": "./index.ts"
   },
+  "files": [
+    "index.ts",
+    "src"
+  ],
   "scripts": {
     "start": "bun run index.ts",
     "compile": "bun build ./index.ts --compile --outfile=dist/drop",

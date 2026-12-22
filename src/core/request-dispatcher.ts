@@ -29,6 +29,9 @@ export class RequestDispatcher {
     if (request.method === 'GET' && pathname === '/_/countdown.js') {
       return this.serveStatic(staticAssets.countdown, 'application/javascript; charset=utf-8');
     }
+    if (request.method === 'GET' && pathname === '/_/favicon.svg') {
+      return this.serveStatic(staticAssets.favicon, 'image/svg+xml');
+    }
     if (request.method === 'POST' && pathname === '/_/upload' && this.options.acceptsUploads) {
       return this.uploadHandler.create(request);
     }

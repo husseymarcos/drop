@@ -2,6 +2,7 @@ import commonCss from '../views/common.css' with { type: 'text' };
 import countdownJs from '../views/countdown.js' with { type: 'text' };
 import downloadHtml from '../views/download.html' with { type: 'text' };
 import expiredHtml from '../views/expired.html' with { type: 'text' };
+import faviconSvg from '../views/favicon.svg' with { type: 'text' };
 import notFoundHtml from '../views/not-found.html' with { type: 'text' };
 import rootHtml from '../views/root.html' with { type: 'text' };
 
@@ -24,6 +25,7 @@ const templates: Record<TemplateName, string> = {
 export const staticAssets = {
   css: asText(commonCss),
   countdown: asText(countdownJs),
+  favicon: asText(faviconSvg),
 };
 
 export function renderTemplate(name: TemplateName, context: TemplateContext): string {
