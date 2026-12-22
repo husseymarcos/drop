@@ -1,0 +1,24 @@
+namespace drop
+
+pub const VERSION: str = "1.1.0"
+
+pub fn wants_version(args: Vec<str>) -> bool {
+    args.contains("--version") || args.contains("-v")
+}
+
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    if wants_version(std.os.args()) {
+        std.sys.Stdio.write_out("$VERSION\n")?
+    }
+    0
+}
+
+test "version flags" {
+    assert wants_version(["drop", "--version"])
+    assert wants_version(["drop", "-v"])
+    assert wants_version(["drop", "file.txt", "--version"])
+    assert !wants_version(["drop"])
+    assert !wants_version(["drop", "file.txt"])
+    assert !wants_version(["drop", "--vers"])
+    assert !wants_version([])
+}
