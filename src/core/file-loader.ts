@@ -1,7 +1,10 @@
 import { readdir, stat } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import type { DropContent } from '../drop.ts';
-import { buildTarStream, type TarEntry } from './tar-stream.ts';
+import { mapWithLimit } from './map-with-limit.ts';
+import { buildTarStream } from './tar-stream.ts';
+
+const CONCURRENT_LOOKUPS = 64;
 
 export class FileLoader {
   async load(filePath: string): Promise<DropContent> {
@@ -28,29 +31,39 @@ export class FileLoader {
   }
 
   private async loadDirectory(directoryPath: string): Promise<DropContent> {
-    const entries: TarEntry[] = [];
-    await this.collectEntries(directoryPath, '', entries);
+    const filePaths = await this.listFiles(directoryPath);
+    const entries = await mapWithLimit(filePaths, CONCURRENT_LOOKUPS, async (path) => {
+      const fullPath = join(directoryPath, path);
+      const { size } = await stat(fullPath);
+      return { path, blob: Bun.file(fullPath).slice(0, size) };
+    });
     return buildTarStream(entries, basename(directoryPath));
   }
 
-  private async collectEntries(
-    directoryPath: string,
-    prefix: string,
-    entries: TarEntry[],
-  ): Promise<void> {
-    const dirEntries = await readdir(directoryPath, { withFileTypes: true });
+  private async listFiles(rootPath: string): Promise<string[]> {
+    const files: string[] = [];
+    let pendingDirectories = [''];
 
-    for (const entry of dirEntries) {
-      const fullPath = join(directoryPath, entry.name);
-      const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name;
+    while (pendingDirectories.length > 0) {
+      const listings = await mapWithLimit(
+        pendingDirectories,
+        CONCURRENT_LOOKUPS,
+        async (directory) => ({
+          directory,
+          children: await readdir(join(rootPath, directory), { withFileTypes: true }),
+        }),
+      );
 
-      if (entry.isDirectory()) {
-        await this.collectEntries(fullPath, relativePath, entries);
-      }
-      else if (entry.isFile()) {
-        const { size } = await stat(fullPath);
-        entries.push({ path: relativePath, blob: Bun.file(fullPath).slice(0, size) });
+      pendingDirectories = [];
+      for (const { directory, children } of listings) {
+        for (const child of children) {
+          const path = directory ? `${directory}/${child.name}` : child.name;
+          if (child.isDirectory()) pendingDirectories.push(path);
+          else if (child.isFile()) files.push(path);
+        }
       }
     }
+
+    return files;
   }
 }
