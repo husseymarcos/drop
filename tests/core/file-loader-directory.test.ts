@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import { mkdtemp, writeFile, mkdir, symlink } from 'node:fs/promises';
+import { mkdtemp, writeFile, mkdir, rm, symlink } from 'node:fs/promises';
 import { join, basename } from 'node:path';
 import { tmpdir } from 'node:os';
 import { FileLoader } from '../../src/core/file-loader.ts';
@@ -49,6 +49,7 @@ describe('FileLoader', () => {
 
     expect([...files.keys()].sort()).toEqual(expected.sort());
     expect(await files.get('d39/inner/deeper/4.txt')?.text()).toBe('39-4');
+    await rm(root, { recursive: true });
   });
 
   it('serves a single file from disk without reading it up front', async () => {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import { mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildTarStream } from '../../src/core/tar-stream.ts';
@@ -92,6 +92,7 @@ describe('buildTarStream', () => {
 
     expect(bytes.length).toBe(content.size);
     expect(await files.get('after.txt')?.text()).toBe('still here');
+    await rm(directory, { recursive: true });
   });
 
   it('fails the download when a file disappears', async () => {
