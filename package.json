@@ -26,12 +26,17 @@
   "bin": {
     "drop": "./index.ts"
   },
+  "files": [
+    "index.ts",
+    "src"
+  ],
   "scripts": {
     "start": "bun run index.ts",
     "compile": "bun build ./index.ts --compile --outfile=dist/drop",
+    "site:build": "bun run site/build.ts",
     "dev": "bun run --watch index.ts",
     "test": "bun test",
-    "check": "eslint . && tsc --noEmit",
+    "check": "eslint . && tsc --noEmit && tsc --noEmit -p site",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
     "prepare": "husky"

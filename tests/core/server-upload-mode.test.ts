@@ -28,6 +28,17 @@ describe('Root upload mode', () => {
     expect(html).toContain('data-expires-at="');
   });
 
+  it('lets people pick single files as well as a whole folder', async () => {
+    ({ server, ledger } = createTestServer({ durationMs: 5 * 60 * 1000, acceptsUploads: true }));
+    const { url: baseUrl } = await server.start();
+
+    const html = await (await fetch(`${baseUrl}/`)).text();
+    const inputs = html.match(/<input[^>]*type="file"[^>]*>/g) ?? [];
+
+    expect(inputs).toHaveLength(2);
+    expect(inputs.filter((input) => input.includes('webkitdirectory'))).toHaveLength(1);
+  });
+
   it('accepts uploads and returns a path that can be used to access the download page', async () => {
     ({ server, ledger } = createTestServer({ durationMs: 5 * 60 * 1000, acceptsUploads: true }));
     const { url: baseUrl } = await server.start();

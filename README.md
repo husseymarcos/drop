@@ -1,4 +1,8 @@
-# Drop
+<p align="center">
+  <img src="brand/drop-icon.png" width="160" alt="Drop icon: a glossy white cloud swallowing a lime green page">
+</p>
+
+<h1 align="center">Drop</h1>
 
 [![CI](https://github.com/husseymarcos/drop/actions/workflows/ci.yml/badge.svg)](https://github.com/husseymarcos/drop/actions/workflows/ci.yml)
 [![npm version](https://img.shields.io/npm/v/@husseymarcos/drop.svg)](https://www.npmjs.com/package/@husseymarcos/drop)
@@ -84,6 +88,7 @@ bun test            # tests
 bunx eslint .       # lint
 bunx tsc --noEmit   # types
 bun run compile     # standalone binary in dist/drop
+bun run site:build  # landing page in out/site (Vercel deploys this)
 ```
 
 On macOS, sign a locally compiled binary before running it: `codesign --remove-signature dist/drop && codesign -s - dist/drop`.

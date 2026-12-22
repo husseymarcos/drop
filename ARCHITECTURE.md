@@ -58,7 +58,8 @@ src/
 
 ### Views (`src/views/`, `src/core/template-renderer.ts`)
 
-- Plain HTML templates with `{{VAR}}` substitution (values are HTML-escaped). Templates, `common.css` and `countdown.js` are imported `with { type: 'text' }`, so `bun build --compile` embeds them in the binary.
+- Plain HTML templates with `{{VAR}}` substitution (values are HTML-escaped). Templates, styles and scripts are imported `with { type: 'text' }` and fonts `with { type: 'file' }`, so `bun build --compile` embeds them in the binary.
+- The download page is a ticket (`ticket.css`, `ticket.js`). The site's sample page reuses both files, so they cannot drift apart.
 
 ### CLI (`src/cli/`, `src/core/server.ts`, `src/core/mdns.ts`)
 

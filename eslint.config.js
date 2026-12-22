@@ -34,4 +34,25 @@ export default [
       '@stylistic/max-len': ['warn', { code: 100, ignoreUrls: true, ignoreStrings: true }],
     },
   },
+  {
+    files: ['site/**/*.ts', 'src/views/*.js'],
+    languageOptions: {
+      globals: {
+        document: 'readonly',
+        window: 'readonly',
+        location: 'readonly',
+        navigator: 'readonly',
+        performance: 'readonly',
+        requestAnimationFrame: 'readonly',
+        cancelAnimationFrame: 'readonly',
+        ResizeObserver: 'readonly',
+        setInterval: 'readonly',
+        clearInterval: 'readonly',
+        FormData: 'readonly',
+        Image: 'readonly',
+        URL: 'readonly',
+        XMLHttpRequest: 'readonly',
+      },
+    },
+  },
 ];

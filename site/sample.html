@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#4a9ff0" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0b1730" media="(prefers-color-scheme: dark)">
+<title>sample.txt · Drop</title>
+<link rel="icon" href="./favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="./sample.css">
+</head>
+<body>
+<main class="ticket-page">
+    <div class="ticket-frame" data-ticket>
+      <div class="ticket-after" role="status" data-after></div>
+      <article class="ticket">
+        <div class="ticket-body">
+          <div class="ticket-file">
+            <span class="ticket-icon" data-extension="TXT" aria-hidden="true">TXT</span>
+            <h1>sample.txt</h1>
+          </div>
+          <dl class="ticket-facts">
+            <div><dt>Size</dt><dd>Under 1 KB</dd></div>
+            <div><dt>From</dt><dd>This website</dd></div>
+            <div><dt>Network</dt><dd>Internet, just for this demo</dd></div>
+            <div data-deadline-row hidden><dt>Good until</dt><dd data-deadline></dd></div>
+          </dl>
+        </div>
+        <div class="ticket-slot">
+          <a class="ticket-stub" href="/sample.txt" download="sample.txt" data-stub><b>Download</b><span data-hint><span data-countdown></span> left</span></a>
+        </div>
+      </article>
+      <template data-started>
+        <p><b>Download started</b></p>
+        <p>A real drop comes straight from the sender's computer.</p>
+        <a class="ticket-link" href="/sample.txt" download="sample.txt" data-again>Download again</a>
+        <p class="ticket-invite">Now try it yourself: install Drop on your machine.</p>
+        <code>curl -fsSL {{INSTALL_URL}} | sh</code>
+      </template>
+      <template data-expired>
+        <p><b>This link has expired</b></p>
+        <p>The sender's timer ran out. Ask them to share it again.</p>
+      </template>
+    </div>
+  </main>
+<script type="module" src="./sample.ts"></script>
+</body>
+</html>
