@@ -26,10 +26,20 @@ pub layer drop.CollisionRandom: std.sys.Random {
     }
 }
 
+pub layer drop.BoundaryRandom: std.sys.Random {
+    let state: std.sync.Shared<std.sync.Mutex<ScriptedState>> =
+        std.sync.Shared.new_mutex<ScriptedState>(
+            ScriptedState { served: 0u64, buf: [], pos: 0u64, collide_until: 1002u64 },
+        )
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        scripted_bytes(state, n)
+    }
+}
+
 pub layer drop.ExhaustionRandom: std.sys.Random {
     let state: std.sync.Shared<std.sync.Mutex<ScriptedState>> =
         std.sync.Shared.new_mutex<ScriptedState>(
-            ScriptedState { served: 0u64, buf: [], pos: 0u64, collide_until: std.u64.MAX },
+            ScriptedState { served: 0u64, buf: [], pos: 0u64, collide_until: 1012u64 },
         )
     fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
         scripted_bytes(state, n)
@@ -90,7 +100,6 @@ test "reports expiry state" {
         let ledger = DropLedger.new()?
         let drop = ledger.create(text_content("f.txt", 97u8), std.time.millis(5000), .None)?
         assert !ledger.has_expired(drop.address)
-        assert !ledger.has_expired(.Slug { value: "never-created" })
         std.sys.Clock.Test.advance(std.time.millis(5001))
         assert ledger.has_expired(drop.address)
     }
@@ -117,6 +126,7 @@ test "returns undefined for non-existent sessions" {
     provide { std.sys.Clock.Test, drop.MovingRandom } {
         let ledger = DropLedger.new()?
         assert ledger.resolve(.Slug { value: "non-existent" }).is_none()
+        assert !ledger.has_expired(.Slug { value: "non-existent" })
     }
 }
 
@@ -195,5 +205,15 @@ test "never resolves at or after expiry" (seed: u64) {
             assert ledger.resolve(drop.address).is_some() == (advance_ms < duration_ms)
             assert ledger.has_expired(drop.address) == (advance_ms >= duration_ms)
         }
+    }
+}
+
+test "succeeds when the hundredth slug candidate is free" {
+    provide { std.sys.Clock.Test, drop.BoundaryRandom } {
+        let ledger = DropLedger.new()?
+        let first = ledger.create(text_content("f.txt", 97u8), std.time.millis(300000), .None)?
+        let second = ledger.create(text_content("f.txt", 97u8), std.time.millis(300000), .None)?
+        assert second.address != first.address
+        assert ledger.resolve(second.address).is_some()
     }
 }

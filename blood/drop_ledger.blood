@@ -54,9 +54,9 @@ pub fn DropLedger.create(
 }
 
 pub fn DropLedger.resolve(l: DropLedger, address: DropAddress) -> Option<Drop> needs { std.sys.Clock } {
-    let found: Option<Drop> = std.SecureMap.get_cloned_str(l.drops, key_for(address))
+    let found = std.SecureMap.get_view_str(l.drops, key_for(address))
     match found {
-        .Some(d) => if d.expires_at <= std.sys.Clock.wall() { .None } else { .Some(d) },
+        .Some(d) => if d.expires_at <= std.sys.Clock.wall() { .None } else { .Some(d.to_owned()) },
         .None => .None,
     }
 }
