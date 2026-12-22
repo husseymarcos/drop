@@ -93,9 +93,9 @@ describe.skipIf(!DROP_BIN)('drop binary lifecycle', () => {
       let firstServer: { stop: () => void } | undefined;
       let secondServer: { stop: () => void } | undefined;
       try {
-        firstServer = Bun.listen({ hostname: '127.0.0.1', port: first, socket: { data() {} } });
+        firstServer = Bun.listen({ hostname: '0.0.0.0', port: first, socket: { data() {} } });
         secondServer = Bun.listen({
-          hostname: '127.0.0.1',
+          hostname: '0.0.0.0',
           port: first + 1,
           socket: { data() {} },
         });
@@ -114,7 +114,7 @@ describe.skipIf(!DROP_BIN)('drop binary lifecycle', () => {
   it('moves to the next free port when the chosen port is taken', async () => {
     const filePath = await helloFixture();
     const takenPort = await consecutiveFreePorts();
-    const blocker = Bun.listen({ hostname: '127.0.0.1', port: takenPort, socket: { data() {} } });
+    const blocker = Bun.listen({ hostname: '0.0.0.0', port: takenPort, socket: { data() {} } });
     try {
       const drop = await startDrop([filePath, '-t', '60s'], { port: takenPort });
       running.push(drop);
