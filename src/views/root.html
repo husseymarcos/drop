@@ -2,343 +2,54 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#4a9ff0" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#0b1730" media="(prefers-color-scheme: dark)" />
   <title>Send a file · Drop</title>
   <link rel="icon" href="/_/favicon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="/_/common.css" />
+  <link rel="stylesheet" href="/_/fonts.css" />
+  <link rel="stylesheet" href="/_/ticket.css" />
 </head>
-  <body class="root-layout" data-drop-root="1" data-expires-at="{{EXPIRES_AT}}">
-  <main class="root-main">
-    <section class="root-list" aria-label="Uploaded files">
-      <article class="card upload-card" data-upload-card>
-        <div class="emoji" aria-hidden="true">☁️</div>
-        <h1>Send a file to this computer</h1>
-        <p class="hint">Drag a file or folder here, or tap to choose one.</p>
-        <form id="drop-upload-form">
-          <input
-            id="drop-file-input"
-            type="file"
-            name="file"
-            multiple
-            webkitdirectory
-            hidden
-          />
-          <button type="button" class="button" id="drop-upload-button">
-            <span>Choose file</span>
-          </button>
-        </form>
-        <p class="hint" id="drop-root-expiry-hint">
-          Accepting files for
-          <span id="drop-root-expiry-countdown">—</span>
-        </p>
-      </article>
-    </section>
+<body data-drop-root="1" data-expires-at="{{EXPIRES_AT}}">
+  <main class="ticket-page">
+    <div class="ticket-column">
+      <div class="ticket-frame" data-upload-card>
+        <div class="ticket-after" role="status" data-after></div>
+        <article class="ticket">
+          <div class="ticket-body">
+            <h1 class="ticket-title">Send a file to this computer</h1>
+            <p class="ticket-lead">Drop files or a folder here, or choose them.</p>
+            <dl class="ticket-facts">
+              <div><dt>To</dt><dd data-host>The receiving computer</dd></div>
+              <div><dt>Network</dt><dd>Local, not encrypted</dd></div>
+              <div data-deadline-row hidden><dt>Open until</dt><dd data-deadline></dd></div>
+            </dl>
+          </div>
+          <div class="ticket-slot">
+            <button type="button" class="ticket-stub" data-choose-files><b>Choose files</b><span data-hint><span data-countdown></span> left</span></button>
+          </div>
+        </article>
+        <template data-expired>
+          <p><b>This page has closed</b></p>
+          <p>The timer ran out. Ask them to open it again.</p>
+        </template>
+      </div>
+      <button type="button" class="ticket-link" data-choose-folder>Choose a folder instead</button>
+      <ul class="sent-list" aria-label="Files you sent" aria-live="polite" data-sent-list></ul>
+      <input type="file" multiple hidden data-file-input>
+      <input type="file" webkitdirectory hidden data-folder-input>
+    </div>
   </main>
+  <template data-sent-row>
+    <li class="sent">
+      <span class="ticket-icon" aria-hidden="true"></span>
+      <div class="sent-text"><p class="sent-name"></p><p class="sent-status"></p></div>
+      <a class="ticket-link" download hidden>Download</a>
+      <span class="sent-bar" aria-hidden="true"></span>
+    </li>
+  </template>
 
   <script src="/_/countdown.js"></script>
-  <script>
-    (function () {
-      const root = document.querySelector('[data-drop-root="1"]');
-      if (!root || !window.Drop || typeof window.Drop.startCountdown !== 'function') return;
-
-      const uploadCard = root.querySelector('[data-upload-card]');
-      const fileInput = document.getElementById('drop-file-input');
-      const uploadButton = document.getElementById('drop-upload-button');
-      const list = document.querySelector('.root-list');
-      const expiryHint = document.getElementById('drop-root-expiry-hint');
-      const expiryCountdown = document.getElementById('drop-root-expiry-countdown');
-
-      if (!uploadCard || !(fileInput instanceof HTMLInputElement) || !(uploadButton instanceof HTMLButtonElement) || !list || !expiryHint || !expiryCountdown) {
-        return;
-      }
-
-      const expiresAtAttr = root.getAttribute('data-expires-at');
-      const expiresAtTime = expiresAtAttr ? Date.parse(expiresAtAttr) : NaN;
-      const expiresAt = Number.isNaN(expiresAtTime)
-        ? Date.now() + 5 * 60 * 1000
-        : expiresAtTime;
-
-      window.Drop.startCountdown({
-        expiresAt,
-        countdownEl: expiryCountdown,
-        hintEl: expiryHint,
-        expiredHintText: 'This upload page has expired.',
-        onExpire: () => {
-          uploadCard.classList.add('is-disabled');
-          uploadButton.setAttribute('disabled', 'true');
-        },
-      });
-
-      const preventDefaults = (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-      };
-
-      ['dragenter', 'dragover', 'dragleave', 'drop'].forEach((eventName) => {
-        uploadCard.addEventListener(eventName, preventDefaults);
-      });
-
-      ['dragenter', 'dragover'].forEach((eventName) => {
-        uploadCard.addEventListener(eventName, () => {
-          uploadCard.classList.add('is-drag-over');
-        });
-      });
-
-      ['dragleave', 'drop'].forEach((eventName) => {
-        uploadCard.addEventListener(eventName, () => {
-          uploadCard.classList.remove('is-drag-over');
-        });
-      });
-
-      const collectFilesFromDirectoryEntry = (entry, pathPrefix = '') => {
-        return new Promise((resolve) => {
-          const files = [];
-
-          if (!entry) {
-            resolve(files);
-            return;
-          }
-
-          if (entry.isFile) {
-            entry.file((file) => {
-              const relativePath = pathPrefix ? `${pathPrefix}/${file.name}` : file.name;
-              files.push({ file, relativePath });
-              resolve(files);
-            });
-          } else if (entry.isDirectory) {
-            const reader = entry.createReader();
-            const readEntries = () => {
-              reader.readEntries(async (entries) => {
-                if (!entries || entries.length === 0) {
-                  resolve(files);
-                  return;
-                }
-
-                const promises = entries.map((child) => collectFilesFromDirectoryEntry(
-                  child,
-                  pathPrefix ? `${pathPrefix}/${entry.name}` : entry.name,
-                ));
-                const nested = await Promise.all(promises);
-                nested.forEach((items) => files.push(...items));
-                readEntries();
-              });
-            };
-            readEntries();
-          } else {
-            resolve(files);
-          }
-        });
-      };
-
-      const uploadFiles = async (files, directoryName) => {
-        if (!files || files.length === 0) return;
-
-        const formData = new FormData();
-
-        files.forEach(({ file, relativePath }) => {
-          const safePath = typeof relativePath === 'string' && relativePath.trim().length > 0
-            ? relativePath
-            : file.name;
-          formData.append('file', file, safePath);
-        });
-
-        if (directoryName) {
-          formData.set('directoryName', directoryName);
-        }
-
-        const response = await fetch('/_/upload', {
-          method: 'POST',
-          body: formData,
-        });
-
-        if (!response.ok) {
-          expiryHint.classList.add('upload-error');
-          expiryHint.textContent = response.status === 413
-            ? 'That file is larger than the sender allows.'
-            : 'Upload failed. Try again.';
-          return;
-        }
-
-        const payload = await response.json();
-        if (!payload || !payload.path) {
-          return;
-        }
-
-        addUploadedCard(
-          payload,
-          directoryName ? null : files[0].file,
-          directoryName ? { isDirectory: true, displayName: directoryName } : undefined,
-        );
-      };
-
-      uploadCard.addEventListener('drop', async (event) => {
-        const dt = event.dataTransfer;
-        if (!dt) return;
-
-        const items = dt.items;
-
-        if (items && items.length > 0) {
-          const directoryEntries = [];
-          for (let i = 0; i < items.length; i += 1) {
-            const item = items[i];
-            if (!item || item.kind !== 'file' || typeof item.webkitGetAsEntry !== 'function') {
-              continue;
-            }
-            const entry = item.webkitGetAsEntry();
-            if (entry && entry.isDirectory) {
-              directoryEntries.push(entry);
-            }
-          }
-
-          if (directoryEntries.length > 0) {
-            const allFiles = [];
-            const entry = directoryEntries[0];
-            const collected = await collectFilesFromDirectoryEntry(entry);
-            allFiles.push(...collected);
-
-            if (allFiles.length > 0) {
-              const firstPath = allFiles[0].relativePath || allFiles[0].file.name;
-              const directoryName = firstPath.split('/')[0] || entry.name || 'folder';
-              await uploadFiles(allFiles, directoryName);
-              return;
-            }
-          }
-        }
-
-        const files = dt.files;
-        if (!files || files.length === 0) return;
-
-        const fileArray = Array.from(files);
-        for (const file of fileArray) {
-          // eslint-disable-next-line no-await-in-loop
-          await uploadFiles([{ file, relativePath: file.name }]);
-        }
-      });
-
-      uploadButton.addEventListener('click', () => {
-        fileInput.click();
-      });
-
-      fileInput.addEventListener('change', async () => {
-        const files = fileInput.files;
-        if (!files || files.length === 0) return;
-
-        const allFiles = Array.from(files);
-        const hasRelativePaths = allFiles.some(
-          (f) => typeof f.webkitRelativePath === 'string' && f.webkitRelativePath.length > 0,
-        );
-
-        if (hasRelativePaths) {
-          const normalized = allFiles.map((file) => {
-            const relativePath = file.webkitRelativePath && file.webkitRelativePath.length > 0
-              ? file.webkitRelativePath
-              : file.name;
-            return { file, relativePath };
-          });
-
-          const firstPath = normalized[0].relativePath;
-          const directoryName = firstPath.split('/')[0] || 'folder';
-
-          await uploadFiles(normalized, directoryName);
-        } else {
-          for (const file of allFiles) {
-            // eslint-disable-next-line no-await-in-loop
-            await uploadFiles([{ file, relativePath: file.name }]);
-          }
-        }
-
-        fileInput.value = '';
-      });
-
-      const formatBytes = (bytes) => {
-        if (!bytes || typeof bytes !== 'number' || Number.isNaN(bytes)) {
-          return '';
-        }
-        const units = ['B', 'KB', 'MB', 'GB'];
-        const k = 1024;
-        const i = Math.floor(Math.log(bytes) / Math.log(k));
-        const value = bytes / (k ** i);
-        return `${value.toFixed(value >= 100 || i === 0 ? 0 : 1)} ${units[i]}`;
-      };
-
-      const addUploadedCard = (payload, file, options) => {
-        const isDirectory = options && options.isDirectory === true;
-        const displayNameOverride = options && typeof options.displayName === 'string'
-          ? options.displayName
-          : undefined;
-
-        const card = document.createElement('article');
-        card.className = 'card uploaded-card';
-
-        if (isDirectory) {
-          const icon = document.createElement('div');
-          icon.className = 'uploaded-card-directory-icon';
-          icon.textContent = '📁';
-          card.appendChild(icon);
-        }
-
-        const title = document.createElement('h2');
-        title.className = 'uploaded-card-title';
-        title.textContent = displayNameOverride || payload.fileName || file?.name || 'Uploaded file';
-
-        const meta = document.createElement('p');
-        meta.className = 'uploaded-card-meta';
-        const sizeFromPayload = typeof payload.fileSize === 'number' ? payload.fileSize : undefined;
-        const sizeBytes = sizeFromPayload ?? (file ? file.size : undefined);
-        const sizeLabel = sizeBytes !== undefined ? formatBytes(sizeBytes) : '';
-        if (sizeLabel) {
-          meta.textContent = sizeLabel;
-        }
-
-        const previewContainer = document.createElement('div');
-        previewContainer.className = 'uploaded-card-preview';
-        const mimeType = (payload.mimeType && typeof payload.mimeType === 'string')
-          ? payload.mimeType
-          : (file && typeof file.type === 'string' ? file.type : '');
-
-        if (file && mimeType.startsWith('image/')) {
-          const img = document.createElement('img');
-          img.alt = payload.fileName || file.name || 'Preview';
-          img.loading = 'lazy';
-          const objectUrl = URL.createObjectURL(file);
-          img.src = objectUrl;
-          img.addEventListener('load', () => {
-            URL.revokeObjectURL(objectUrl);
-          });
-          previewContainer.appendChild(img);
-        } else if (file && mimeType === 'application/pdf') {
-          const objectUrl = URL.createObjectURL(file);
-          const embed = document.createElement('embed');
-          embed.src = objectUrl;
-          embed.type = 'application/pdf';
-          embed.setAttribute('aria-label', payload.fileName || file.name || 'PDF preview');
-          previewContainer.appendChild(embed);
-        }
-
-        const link = document.createElement('a');
-        link.href = `${payload.path}?download=1`;
-        link.className = 'button';
-        link.textContent = 'Download';
-        link.addEventListener('click', (event) => {
-          event.preventDefault();
-          const iframe = document.createElement('iframe');
-          iframe.src = link.href;
-          iframe.style.display = 'none';
-          document.body.appendChild(iframe);
-        });
-
-        card.appendChild(title);
-        if (meta.textContent) {
-          card.appendChild(meta);
-        }
-        if (previewContainer.childNodes.length > 0) {
-          card.appendChild(previewContainer);
-        }
-        card.appendChild(link);
-
-        list.appendChild(card);
-      };
-    }());
-  </script>
+  <script src="/_/upload.js"></script>
 </body>
 </html>

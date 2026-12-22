@@ -1,0 +1,288 @@
+:root {
+  color-scheme: light dark;
+  --ink: #0f1d33;
+  --text: #0f1d33;
+  --text-soft: #3d4f6a;
+  --sky: linear-gradient(180deg, #4a9ff0 0%, #8fcbfa 46%, #d9edff 100%);
+  --ease: cubic-bezier(0.23, 1, 0.32, 1);
+  --lime-face: linear-gradient(180deg, #f1ffb4 0%, #d6f86b 52%, #b7dd3c 100%);
+  --paper: linear-gradient(180deg, #ffffff, #f1f7fe);
+  --rule: rgba(15, 29, 51, 0.12);
+  --notch: 13px;
+  --lift: drop-shadow(0 1px 1px rgba(20, 70, 130, 0.35)) drop-shadow(0 28px 30px rgba(15, 60, 120, 0.32));
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --text: #eef4ff;
+    --text-soft: #b3c1d8;
+    --paper: linear-gradient(180deg, #2a4068, #1a2945);
+    --rule: rgba(238, 244, 255, 0.14);
+    --sky: linear-gradient(180deg, #0b1730 0%, #163766 60%, #1b4177 100%);
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  color: var(--text);
+  background: var(--sky) fixed;
+  font: 400 17px/1.45 'Figtree', system-ui, sans-serif;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-text-size-adjust: 100%;
+}
+
+h1, p, dl, dd { margin: 0; }
+
+h1 {
+  font: 600 40px/1 'Fredoka', ui-rounded, system-ui, sans-serif;
+  letter-spacing: -0.025em;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+
+[hidden] { display: none !important; }
+:focus-visible { outline: 3px solid var(--text); outline-offset: 4px; }
+
+.ticket-page {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: max(24px, env(safe-area-inset-top)) 16px max(24px, env(safe-area-inset-bottom));
+  overflow-x: clip;
+}
+
+.ticket-frame { position: relative; width: min(420px, 100%); }
+
+.ticket {
+  display: flex;
+  flex-direction: column;
+  filter: var(--lift);
+  animation: ticket-in 280ms var(--ease) backwards;
+}
+
+.ticket-body {
+  position: relative;
+  padding: 28px 26px 24px;
+  border-radius: 32px 32px 0 0;
+  background: var(--paper);
+  -webkit-mask: radial-gradient(circle var(--notch) at 0 100%, #0000 98%, #000) 0 0 / 51% 100% no-repeat, radial-gradient(circle var(--notch) at 100% 100%, #0000 98%, #000) 100% 0 / 51% 100% no-repeat;
+  mask: radial-gradient(circle var(--notch) at 0 100%, #0000 98%, #000) 0 0 / 51% 100% no-repeat, radial-gradient(circle var(--notch) at 100% 100%, #0000 98%, #000) 100% 0 / 51% 100% no-repeat;
+}
+
+.ticket-file { display: flex; align-items: center; gap: 18px; }
+.ticket-file h1 { min-width: 0; font-size: 34px; }
+.ticket-file h1.is-long { font-size: 24px; line-height: 1.1; }
+
+.ticket-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 68px;
+  height: 80px;
+  border-radius: 18px;
+  background: linear-gradient(180deg, #7dbdf8, #2f7fd6 60%, #2769b3);
+  box-shadow: inset 0 3px 2px rgba(255, 255, 255, 0.7), inset 0 -5px 6px rgba(0, 0, 0, 0.18), 0 12px 18px -10px rgba(13, 50, 100, 0.55);
+  color: #fff;
+  font: 700 19px/1 'Fredoka', ui-rounded, sans-serif;
+}
+
+.ticket-icon[data-extension='PDF'] { background: linear-gradient(180deg, #ff8f86, #e5483f 60%, #c9332c); }
+.ticket-icon:is([data-extension='TAR'], [data-extension='ZIP']) { background: linear-gradient(180deg, #ffe58a, #ffc93c 60%, #f0ac14); color: #0f1d33; }
+.ticket-icon:is([data-extension='MP4'], [data-extension='MOV']) { background: linear-gradient(180deg, #4a6596, #1d3157 55%, #0f1d33); }
+
+.ticket-facts { display: grid; margin-top: 22px; }
+.ticket-facts div { display: flex; justify-content: space-between; gap: 20px; padding: 10px 0; border-top: 1px solid var(--rule); }
+.ticket-facts dt { color: var(--text-soft); }
+.ticket-facts dd { font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; }
+
+.ticket-slot { position: relative; min-height: 116px; }
+
+.ticket-stub {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  border: 0;
+  border-radius: 0 0 32px 32px;
+  background: var(--lime-face);
+  box-shadow: inset 0 -4px 4px rgba(80, 110, 0, 0.36);
+  color: #1b2a05;
+  font: 500 17px/1 'Figtree', system-ui, sans-serif;
+  text-decoration: none;
+  font-variant-numeric: tabular-nums;
+  touch-action: manipulation;
+  transform-origin: 0 0;
+  -webkit-mask: radial-gradient(circle var(--notch) at 0 0, #0000 98%, #000) 0 0 / 51% 100% no-repeat, radial-gradient(circle var(--notch) at 100% 0, #0000 98%, #000) 100% 0 / 51% 100% no-repeat;
+  mask: radial-gradient(circle var(--notch) at 0 0, #0000 98%, #000) 0 0 / 51% 100% no-repeat, radial-gradient(circle var(--notch) at 100% 0, #0000 98%, #000) 100% 0 / 51% 100% no-repeat;
+  transition: transform 180ms var(--ease);
+}
+
+.ticket-stub::before {
+  content: '';
+  position: absolute;
+  top: -1px;
+  left: 24px;
+  right: 24px;
+  border-top: 3px dotted rgba(27, 42, 5, 0.5);
+}
+
+.ticket-stub b { font: 600 32px/1 'Fredoka', ui-rounded, sans-serif; letter-spacing: -0.02em; }
+.ticket-stub:active { transform: rotate(1.2deg); }
+.ticket-stub:focus-visible { outline: 3px solid #1b2a05; outline-offset: -10px; }
+.is-torn .ticket-stub { pointer-events: none; animation: ticket-tear 560ms forwards; }
+
+.ticket-after { position: absolute; inset: calc(100% - 116px) 0 auto; display: grid; align-content: center; justify-items: center; min-height: 116px; padding: 12px 26px; visibility: hidden; text-align: center; color: var(--ink); opacity: 0; }
+.ticket-after b { font: 600 24px/1.2 'Fredoka', ui-rounded, sans-serif; }
+.is-torn .ticket-after, .is-expired .ticket-after { z-index: 1; visibility: visible; opacity: 1; transition: opacity 200ms 180ms ease-out; }
+
+.ticket-link:focus-visible {
+  border-radius: 12px;
+  outline-offset: -4px;
+}
+
+.ticket-invite { margin-top: 10px; font-size: 16px; }
+
+.ticket-after code {
+  margin-top: 8px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  background: #0f1d33;
+  color: #eef4ff;
+  font: 13px/1.5 ui-monospace, 'SF Mono', Menlo, monospace;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.ticket-note {
+  width: min(420px, 100%);
+  padding: 36px 28px 40px;
+  border-radius: 32px;
+  background: var(--paper);
+  filter: var(--lift);
+  text-align: center;
+}
+
+.ticket-note h1 { font-size: 32px; }
+.ticket-note p { margin-top: 12px; color: var(--text-soft); text-wrap: pretty; }
+
+.is-expired :is(.ticket-file, .ticket-facts, .ticket-title, .ticket-lead) { opacity: 0.5; }
+
+.ticket-column { display: grid; justify-items: center; gap: 14px; width: min(420px, 100%); }
+.ticket-title { max-width: 12em; }
+.ticket-lead { margin-top: 12px; color: var(--text-soft); }
+button.ticket-stub { cursor: pointer; }
+
+.ticket-body::after {
+  content: '';
+  position: absolute;
+  inset: 12px;
+  border: 3px dashed #2f7fd6;
+  border-radius: 22px;
+  background: rgba(90, 169, 240, 0.14);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 150ms ease-out;
+}
+
+.is-drag-over .ticket-body::after { opacity: 1; }
+
+.ticket-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 12px;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: 600 16px/1 'Figtree', system-ui, sans-serif;
+  text-decoration: underline;
+  text-underline-offset: 0.25em;
+  cursor: pointer;
+}
+
+.sent-list { display: grid; gap: 10px; width: 100%; margin: 0; padding: 0; list-style: none; }
+
+.sent {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 10px 14px 16px;
+  overflow: hidden;
+  border-radius: 22px;
+  background: var(--paper);
+  box-shadow: 0 1px 2px rgba(20, 70, 130, 0.3), 0 14px 24px -14px rgba(15, 60, 120, 0.5);
+}
+
+.sent .ticket-icon { width: 46px; height: 54px; overflow: hidden; border-radius: 13px; font-size: 13px; }
+.sent .ticket-icon img { width: 100%; height: 100%; object-fit: cover; }
+.sent-text { flex: 1; min-width: 0; }
+.sent-name { font-weight: 650; overflow-wrap: anywhere; }
+.sent-status { color: var(--text-soft); font-size: 16px; font-variant-numeric: tabular-nums; }
+.is-failed .sent-status { color: #c2410c; }
+
+.sent-bar {
+  position: absolute;
+  inset: auto 0 0;
+  height: 5px;
+  background: #a5cc2e;
+  transform: scaleX(0);
+  transform-origin: 0 50%;
+  transition: transform 200ms linear, opacity 200ms 200ms ease-out;
+}
+
+:is(.is-sent, .is-failed) .sent-bar { opacity: 0; }
+
+@media (max-width: 360px) {
+  .ticket-file h1 { font-size: 28px; }
+  .ticket-file h1.is-long { font-size: 21px; }
+}
+
+@media (min-width: 860px) {
+  .ticket-frame, .ticket-column { width: min(860px, 100%); }
+  .ticket { flex-direction: row; min-height: 330px; }
+  .ticket-after { inset: 0 0 0 auto; width: 270px; padding-right: 0; }
+  .ticket-body {
+    flex: 1;
+    min-width: 0;
+    padding: 36px 40px 28px;
+    border-radius: 36px 0 0 36px;
+    -webkit-mask: radial-gradient(circle var(--notch) at 100% 0, #0000 98%, #000) 0 0 / 100% 51% no-repeat, radial-gradient(circle var(--notch) at 100% 100%, #0000 98%, #000) 0 100% / 100% 51% no-repeat;
+    mask: radial-gradient(circle var(--notch) at 100% 0, #0000 98%, #000) 0 0 / 100% 51% no-repeat, radial-gradient(circle var(--notch) at 100% 100%, #0000 98%, #000) 0 100% / 100% 51% no-repeat;
+  }
+  .ticket-file h1 { font-size: 46px; }
+  .ticket-file h1.is-long { font-size: 30px; }
+  .ticket-slot { width: 270px; display: grid; align-items: center; }
+  .ticket-stub {
+    border-radius: 0 36px 36px 0;
+    -webkit-mask: radial-gradient(circle var(--notch) at 0 0, #0000 98%, #000) 0 0 / 100% 51% no-repeat, radial-gradient(circle var(--notch) at 0 100%, #0000 98%, #000) 0 100% / 100% 51% no-repeat;
+    mask: radial-gradient(circle var(--notch) at 0 0, #0000 98%, #000) 0 0 / 100% 51% no-repeat, radial-gradient(circle var(--notch) at 0 100%, #0000 98%, #000) 0 100% / 100% 51% no-repeat;
+  }
+  .ticket-stub::before { inset: 24px auto 24px -1px; border-top: 0; border-left: 3px dotted rgba(27, 42, 5, 0.5); }
+  .ticket-stub b { font-size: 38px; }
+}
+
+@media (prefers-color-scheme: dark) {
+  .ticket-after { color: var(--text); }
+  .is-failed .sent-status { color: #ffb08a; }
+}
+
+@keyframes ticket-in { from { opacity: 0; transform: translateY(18px); } }
+@keyframes ticket-tear {
+  0% { transform: none; opacity: 1; animation-timing-function: cubic-bezier(0.23, 1, 0.32, 1); }
+  45% { transform: rotate(9deg); opacity: 1; animation-timing-function: cubic-bezier(0.5, 0, 0.75, 0.4); }
+  100% { transform: translateY(70dvh) rotate(24deg); opacity: 0; }
+}
+@keyframes ticket-fade { to { opacity: 0; } }
+
+@media (prefers-reduced-motion: reduce) {
+  .ticket { animation: none; }
+  .ticket-stub:active { transform: none; }
+  .is-torn .ticket-stub { animation: ticket-fade 160ms ease-out forwards; }
+}

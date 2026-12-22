@@ -1,0 +1,6 @@
+You just received a file the way Drop sends one.
+
+This sample came from the Drop website. A real drop comes straight
+from the computer of whoever is sharing it, over your Wi-Fi.
+
+https://github.com/husseymarcos/drop

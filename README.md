@@ -88,6 +88,7 @@ bun test            # tests
 bunx eslint .       # lint
 bunx tsc --noEmit   # types
 bun run compile     # standalone binary in dist/drop
+bun run site:build  # landing page in out/site (Vercel deploys this)
 ```
 
 On macOS, sign a locally compiled binary before running it: `codesign --remove-signature dist/drop && codesign -s - dist/drop`.

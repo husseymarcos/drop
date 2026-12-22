@@ -20,4 +20,29 @@ describe('renderTemplate', () => {
     const html = renderTemplate('not-found', {});
     expect(html).not.toMatch(/{{[A-Z_]+}}/);
   });
+
+  it('names the file type on the ticket', () => {
+    const labelFor = (filename: string): string | undefined =>
+      renderTemplate('download', { filename }).match(/data-extension="([^"]*)"/)?.[1];
+
+    expect(labelFor('report.pdf')).toBe('PDF');
+    expect(labelFor('photos.tar')).toBe('TAR');
+    expect(labelFor('Makefile')).toBe('FILE');
+    expect(labelFor('notes.something')).toBe('FILE');
+  });
+
+  it('lets long names wrap at their separators and stay escaped', () => {
+    const html = renderTemplate('download', { filename: 'q4_report_<b>final</b>-v7.pdf' });
+
+    expect(html).toContain('q4<wbr>_report<wbr>_&lt;b&gt;final&lt;/b&gt;<wbr>-v7<wbr>.pdf');
+    expect(html).not.toContain('<b>final');
+    expect(html).toContain('class="is-long"');
+    expect(renderTemplate('download', { filename: 'report.pdf' })).not.toContain('class="is-long"');
+  });
+
+  it('shows names that contain replacement patterns or placeholders as they are', () => {
+    const html = renderTemplate('download', { filename: '$&{{SIZE}}.txt', size: '3 KB' });
+
+    expect(html).toContain('<title>$&amp;{{SIZE}}.txt · Drop</title>');
+  });
 });

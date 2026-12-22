@@ -61,7 +61,10 @@ jobs:
         run: bun install
 
       - name: Type check
-        run: bunx tsc --noEmit
+        run: bunx tsc --noEmit && bunx tsc --noEmit -p site
+
+      - name: Build site
+        run: bun run site:build
 
       - name: Compile standalone binary
         run: bun run compile
