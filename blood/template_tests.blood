@@ -65,8 +65,11 @@ test "substitutes expires_at in root template" {
 }
 
 test "leaves empty strings for missing context keys" {
-    let html: str = render_template(.NotFound, TemplateContext { filename: .None, size: .None, path: .None, expires_at: .None })
+    let html: str = render_template(.Download, TemplateContext { filename: .None, size: .None, path: .None, expires_at: .None })
     assert !html.contains("{{")
+    assert html.contains("<title> · Drop</title>")
+    assert html.contains("data-extension=\"FILE\"")
+    assert html.contains("href=\"?download=1\"")
 }
 
 test "names the file type on the ticket" {
@@ -82,6 +85,10 @@ test "lets long names wrap at their separators and stay escaped" {
     assert !html.contains("<b>final")
     assert html.contains("class=\"is-long\"")
     assert !render_template(.Download, named_context("report.pdf")).contains("class=\"is-long\"")
+    assert render_template(.Download, named_context("vacation-📷📷.jpg")).contains("class=\"is-long\"")
+    let dotted: str = render_template(.Download, named_context(".hidden-file.txt"))
+    assert dotted.contains(".hidden<wbr>-file<wbr>.txt")
+    assert !dotted.contains("<wbr>.hidden")
 }
 
 test "shows names that contain replacement patterns or placeholders as they are" {

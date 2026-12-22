@@ -115,7 +115,7 @@ priv fn substitute(template: str, values: TemplateValues) -> str {
     let i: u64 = 0
     while i < template.len() {
         let key_end: u64 = placeholder_end(template, i)
-        if placeholder_start(template, i) && key_end > 0 {
+        if key_end > 0 {
             let key: view str = template[i + 2..key_end]
             out.push_str(value_for(key, values))
             i = key_end + 2
@@ -168,8 +168,8 @@ priv fn value_for(key: str, values: TemplateValues) -> str {
 
 priv fn long_name(filename: str) -> bool {
     let count: u64 = 0
-    for _c in filename.chars() {
-        count += 1
+    for c in filename.chars() {
+        count += if c > 65535 { 2 } else { 1 }
     }
     count > 16
 }
@@ -211,7 +211,7 @@ priv fn breakable_name(filename: str) -> str {
     let out = std.bytes.Bytes.new()
     for i in 0..filename.len() {
         let b: u8 = filename.byte(i)
-        if b == '_' || b == '.' || b == '-' {
+        if i > 0 && (b == '_' || b == '.' || b == '-') {
             out.push_str("<wbr>")
             out.push_byte(b)
         } else {

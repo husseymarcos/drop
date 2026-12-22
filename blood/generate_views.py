@@ -74,7 +74,7 @@ def generate() -> str:
         "",
     ]
     for name, rel in TEXT_ASSETS:
-        text = (VIEWS / rel).read_text(encoding="utf-8")
+        text = (VIEWS / rel).read_bytes().decode("utf-8")
         lines.append(f'pub const {name}: str = "{escape_str(text)}"')
         lines.append("")
     for name, rel in FONT_ASSETS:
@@ -85,9 +85,9 @@ def generate() -> str:
 
 
 def main() -> int:
-    generated = generate()
+    generated = generate().encode("utf-8")
     if "--check" in sys.argv[1:]:
-        current = OUTPUT.read_text(encoding="utf-8") if OUTPUT.exists() else None
+        current = OUTPUT.read_bytes() if OUTPUT.exists() else None
         if current != generated:
             print(
                 "blood/views.blood is stale; run python3 blood/generate_views.py",
@@ -95,7 +95,7 @@ def main() -> int:
             )
             return 1
         return 0
-    OUTPUT.write_text(generated, encoding="utf-8", newline="\n")
+    OUTPUT.write_bytes(generated)
     return 0
 
 
