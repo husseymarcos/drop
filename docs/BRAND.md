@@ -5,7 +5,7 @@ Status: emoji, style, base colour, personality and icon are locked. Icon artwork
 ## Settled decisions
 
 - **Market and language:** people who live in a terminal, and whoever they hand a file to. English in the product and docs.
-- **Name:** Drop. Domain and trademark checks: pending.
+- **Name:** Drop. Domain: `usedrop.online`, on Vercel. Trademark check: pending.
 - **Emoji:** ☁️ a cloud. Why it fits: your file floats across the room and the link is gone soon after. It is a small cloud of your own, on your network, and not "the cloud".
 - **Personality:** light and quick at the core, wrapped in ☁️ energy. Serious states (errors, expiry, security limits) stay calm and plain; brand moments (hero, waiting file, empty states, success) carry the cloud.
 - **Theme base:** both. Day sky in light mode, night sky in dark mode.
@@ -92,4 +92,4 @@ Never imply that Drop encrypts files, or that a file is stored in the cloud.
 ## Open items
 
 1. Professional redraw of the icon as a vector.
-2. Domain and trademark checks.
+2. Trademark check.
