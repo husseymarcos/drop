@@ -178,28 +178,22 @@ test "gives up after 100 colliding slug candidates" {
     }
 }
 
-test "never resolves at or after expiry" {
-    verify.property(seed: 494, trials: 200) { mut t =>
-        let duration_ms: u64 = t.uint_span(0u64, 3600000u64)
-        let advance_ms: u64 = t.uint_span(0u64, 3600000u64)
-        let outcome: Option<bool> = provide { std.sys.Clock.Test, drop.MovingRandom } {
-            try {
-                let ledger = DropLedger.new()?
-                let drop = ledger.create(
-                    text_content("f.txt", 97u8),
-                    std.time.millis(duration_ms.to_i64()),
-                    .None,
-                )?
-                std.sys.Clock.Test.advance(std.time.millis(advance_ms.to_i64()))
-                let resolved: bool = ledger.resolve(drop.address).is_some()
-                let expired: bool = ledger.has_expired(drop.address)
-                .Some(resolved == (advance_ms < duration_ms) && expired == (advance_ms >= duration_ms))
-            } catch {
-                std.sys.IoError { .. } => .None,
-                CreateError.SlugExhausted => .None,
-                std.os.Errno { .. } => .None,
-            }
+
+test "never resolves at or after expiry" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _trial in 0..200u64 {
+        let duration_ms: u64 = rng.range_u64(0u64, 3600001u64)
+        let advance_ms: u64 = rng.range_u64(0u64, 3600001u64)
+        provide { std.sys.Clock.Test, drop.MovingRandom } {
+            let ledger = DropLedger.new()?
+            let drop = ledger.create(
+                text_content("f.txt", 97u8),
+                std.time.millis(duration_ms.to_i64()),
+                .None,
+            )?
+            std.sys.Clock.Test.advance(std.time.millis(advance_ms.to_i64()))
+            assert ledger.resolve(drop.address).is_some() == (advance_ms < duration_ms)
+            assert ledger.has_expired(drop.address) == (advance_ms >= duration_ms)
         }
-        outcome ?? false
     }
 }
