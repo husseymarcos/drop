@@ -164,25 +164,28 @@ pub fn server_url(advertised_host: str, port: u16) -> str {
     }
 }
 
-/// Serves pages on a bound listener until `stop_now` fires, then closes the
-/// listener and every open connection at once.
+/// Serves pages and downloads on a bound listener until `stop_now` fires,
+/// then closes the listener and every open connection at once. Download
+/// starts are reported to `activity`, the shared log the CLI drains.
 pub fn serve(
     move bound: BoundServer,
     ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
+    activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
     config: DropServerConfig,
-) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError } {
     let BoundServer { listener, port: _port, stop } = bound
     errdefer { release_stop_signal(move stop) }
-    run(move listener, ledger, config, stop)?
+    run(move listener, ledger, activity, config, stop)?
     release_stop_signal(move stop)
 }
 
 priv fn run(
     move listener: std.os.Fd,
     ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
+    activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
     config: DropServerConfig,
     stop: StopSignal,
-) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError } {
     errdefer { std.sys.Net.close_quiet(move listener) }
     let poller = std.sys.Poll.open()?
     errdefer { let _closed = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false } }
@@ -193,7 +196,7 @@ priv fn run(
     let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
     scope {
         for _wi in 0..worker_count {
-            tasks.push(move fork { worker(ch, ledger.share(), config, stop_signal_share(stop)) })
+            tasks.push(move fork { worker(ch, ledger.share(), activity.share(), config, stop_signal_share(stop)) })
         }
         let loop_stop = stop_signal_share(stop)
         loop {
@@ -237,17 +240,19 @@ priv fn run(
 priv fn worker(
     ch: std.sync.Channel<(std.os.Fd, i32, u64)>,
     move ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
+    move activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
     config: DropServerConfig,
     move stop: StopSignal,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
     loop {
         let pair = try { ch.recv()? } catch { std.sync.ChannelClosed { .. } => {
             std.sync.Shared.release_mutex(move ledger)
+            std.sync.Shared.release_mutex(move activity)
             release_stop_signal(move stop)
             return
         } }
         let (conn, raw, deadline) = pair
-        handle_conn(conn, ledger, config, stop, raw, deadline)
+        handle_conn(conn, ledger, activity, config, stop, raw, deadline)
     }
 }
 
@@ -266,11 +271,12 @@ priv fn poll_readable(conn: std.os.Fd, cap_ns: u64) -> Option<bool> needs { std.
 priv fn handle_conn(
     move conn: std.os.Fd,
     ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
+    activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
     config: DropServerConfig,
     stop: StopSignal,
     raw: i32,
     deadline: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
     let buf = std.bytes.Bytes.new()
     let scan: u64 = 0
     let limits = http.ConnLimits { max_head: config.max_head_bytes, max_headers: http.MAX_HEADERS, max_body: 0 }
@@ -340,8 +346,10 @@ priv fn handle_conn(
                     accepts_uploads: config.accepts_uploads,
                     root_expires_at: config.root_expires_at,
                 }
-                let resp = dispatch(ledger, dispatch_config, method, target)
-                write_response(conn, resp, method != http.Method.Head)
+                match dispatch(ledger, dispatch_config, method, target) {
+                    .Page(resp) => write_response(conn, resp, method != http.Method.Head),
+                    .Download(plan) => stream_download(conn, move plan, activity, stop),
+                }
             },
             .None => {
                 if refused {
@@ -352,6 +360,65 @@ priv fn handle_conn(
     }
     registry_remove(stop, raw)
     std.sys.Net.close_quiet(move conn)
+}
+
+pub const DOWNLOAD_CHUNK: u64 = 262144
+
+priv fn log_activity(activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>, message: str) {
+    activity.with_mutex { mut v => v.push(message.clone()) }
+}
+
+/// Streams one download under its exact `Content-Length`: files are opened
+/// fresh and sent with `sendfile` in bounded chunks, bytes in memory are
+/// written straight out. The connection closes right after, so a file
+/// that shrank or vanished ends short — never padded, never a success.
+priv fn stream_download(
+    conn: std.os.Fd,
+    move plan: DownloadPlan,
+    activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    stop: StopSignal,
+) needs { std.sys.Net, std.sys.Fs } {
+    let DownloadPlan { file_name, mime_type, size, source, log_message } = plan
+    match source {
+        .FileNear { path } => stream_file(conn, path, mime_type, size, file_name, log_message, activity, stop),
+        .BytesNear { bytes } => {
+            log_activity(activity, log_message)
+            if resp_send_text(conn, download_head(file_name, mime_type, size)) {
+                let _sent = resp_send_bytes(conn, bytes.view_of())
+            }
+        },
+        .FolderNear => {},
+    }
+}
+
+priv fn stream_file(
+    conn: std.os.Fd,
+    path: str,
+    mime_type: str,
+    size: u64,
+    file_name: str,
+    log_message: str,
+    activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    stop: StopSignal,
+) needs { std.sys.Net, std.sys.Fs } {
+    let file = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch { std.sys.IoError { .. } => return }
+    log_activity(activity, log_message)
+    if resp_send_text(conn, download_head(file_name, mime_type, size)) {
+        let offset: u64 = 0
+        while offset < size {
+            if stop_is_set(stop) {
+                break
+            }
+            let remaining = size - offset
+            let want: u64 = if remaining < DOWNLOAD_CHUNK { remaining } else { DOWNLOAD_CHUNK }
+            let moved: u64 = try { std.sys.Net.sendfile(conn, file, offset, want)? } catch { std.sys.IoError { .. } => 0 }
+            if moved == 0 {
+                break
+            }
+            offset += moved
+        }
+    }
+    std.sys.Fs.close_quiet(move file)
 }
 
 priv fn write_response(conn: std.os.Fd, resp: PageResponse, include_body: bool) needs { std.sys.Net } {

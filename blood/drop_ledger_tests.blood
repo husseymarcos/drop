@@ -5,7 +5,7 @@ priv fn text_content(file_name: str, byte: u8) -> DropContent {
         file_name: file_name.clone(),
         mime_type: "text/plain",
         size: 1u64,
-        bytes: [byte],
+        source: .BytesNear { bytes: [byte] },
     }
 }
 

@@ -1,0 +1,110 @@
+namespace drop
+
+priv fn tmp_dir(leaf: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let root: str = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let dir = std.path.join(root, "drop29-$leaf")
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+priv fn tmp_file(leaf: str, name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.path.join(tmp_dir(leaf)?, name)
+}
+
+priv fn tmp_cleanup(path: str) needs { std.sys.Fs } {
+    let _removed = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    let parent: str = std.path.parent(path) ?? ""
+    if !parent.is_empty() {
+        let _removed_dir = try { std.sys.Fs.remove(parent)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "serves a single file from disk without reading it up front" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let path = tmp_file("dropfile", "root.txt")?
+        std.sys.Fs.write(path, std.bytes.of_str("root file"))?
+        let content = load_file(path)?
+        assert content.file_name == "root.txt"
+        assert content.size == 9
+        assert content.mime_type == "text/plain;charset=utf-8"
+        match content.source {
+            .FileNear { path: p } => assert p == path,
+            .BytesNear { bytes: _b } => assert false,
+            .FolderNear => assert false,
+        }
+        tmp_cleanup(path)
+    }
+}
+
+test "loading a directory fails until tar streaming lands" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let path = tmp_dir("dropdir")?
+        let failed = try {
+            load_file(path)?
+            false
+        } catch { std.sys.IoError { kind } => kind == .IsDir }
+        assert failed
+        tmp_cleanup(path)
+    }
+}
+
+test "loading a missing file fails with not found" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let path = tmp_file("dropgone", "gone.txt")?
+        let failed = try {
+            load_file(path)?
+            false
+        } catch { std.sys.IoError { kind } => kind == .NotFound }
+        assert failed
+        tmp_cleanup(path)
+    }
+}
+
+test "base name takes the last path segment" {
+    assert base_name("/tmp/a/hello.txt") == "hello.txt"
+    assert base_name("hello.txt") == "hello.txt"
+    assert base_name("/hello.txt") == "hello.txt"
+    assert base_name("/tmp/a/hello.txt/") == "hello.txt"
+    assert base_name("a/b") == "b"
+}
+
+test "mime types match the values bun reports" {
+    assert mime_type_for("notes.txt") == "text/plain;charset=utf-8"
+    assert mime_type_for("NOTES.TXT") == "text/plain;charset=utf-8"
+    assert mime_type_for("page.HTML") == "text/html;charset=utf-8"
+    assert mime_type_for("style.css") == "text/css;charset=utf-8"
+    assert mime_type_for("app.js") == "text/javascript;charset=utf-8"
+    assert mime_type_for("data.json") == "application/json;charset=utf-8"
+    assert mime_type_for("report.pdf") == "application/pdf"
+    assert mime_type_for("photo.png") == "image/png"
+    assert mime_type_for("photo.JPG") == "image/jpeg"
+    assert mime_type_for("photo.jpeg") == "image/jpeg"
+    assert mime_type_for("anim.gif") == "image/gif"
+    assert mime_type_for("pic.webp") == "image/webp"
+    assert mime_type_for("icon.svg") == "image/svg+xml"
+    assert mime_type_for("song.mp3") == "audio/mpeg"
+    assert mime_type_for("clip.mp4") == "video/mp4"
+    assert mime_type_for("clip.mov") == "video/quicktime"
+    assert mime_type_for("pack.zip") == "application/zip"
+    assert mime_type_for("pack.gz") == "application/gzip"
+    assert mime_type_for("pack.tar") == "application/x-tar"
+    assert mime_type_for("notes.md") == "text/markdown"
+    assert mime_type_for("table.csv") == "text/csv"
+    assert mime_type_for("doc.docx") ==
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    assert mime_type_for("sheet.xlsx") ==
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    assert mime_type_for("font.woff2") == "font/woff2"
+    assert mime_type_for("prog.wasm") == "application/wasm"
+    assert mime_type_for("archive.tar.gz") == "application/gzip"
+    assert mime_type_for(".hidden.txt") == "text/plain;charset=utf-8"
+}
+
+test "unknown extensions fall back to octet stream" {
+    assert mime_type_for("README") == "application/octet-stream"
+    assert mime_type_for(".gitignore") == "application/octet-stream"
+    assert mime_type_for(".txt") == "application/octet-stream"
+    assert mime_type_for("trailing.") == "application/octet-stream"
+    assert mime_type_for("mystery.qqq") == "application/octet-stream"
+    assert mime_type_for("script.py") == "application/octet-stream"
+}

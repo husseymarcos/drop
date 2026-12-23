@@ -5,7 +5,7 @@ priv fn srv_content(file_name: str, text: str) -> DropContent {
         file_name: file_name.clone(),
         mime_type: "text/plain",
         size: text.len(),
-        bytes: std.bytes.of_str(text),
+        source: .BytesNear { bytes: std.bytes.of_str(text) },
     }
 }
 
@@ -158,24 +158,31 @@ priv fn srv_request_raw(port: u16, payload: Vec<u8>) -> str needs { std.sys.Net,
     }
 }
 
+priv fn srv_log_has(activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>, message: str) -> bool {
+    activity.with_mutex { mut v => v.contains(message) }
+}
+
 priv fn srv_serve_from(
     ch: std.sync.Channel<std.os.Fd>,
     port: u16,
     move stop: StopSignal,
     move ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
+    move activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
     config: DropServerConfig,
-) -> bool needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Clock } {
+) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.tasks.Tasks, std.sys.Clock } {
     let fd = try { ch.recv()? } catch { std.sync.ChannelClosed { .. } => {
         release_stop_signal(move stop)
         std.sync.Shared.release_mutex(move ledger)
+        std.sync.Shared.release_mutex(move activity)
         return false
     } }
     let bound = BoundServer { listener: fd, port: port, stop: stop }
     let served: bool = try {
-        serve(move bound, ledger, config)?
+        serve(move bound, ledger, activity, config)?
         true
     } catch { std.sys.IoError { .. } => false }
     std.sync.Shared.release_mutex(move ledger)
+    std.sync.Shared.release_mutex(move activity)
     served
 }
 
@@ -187,9 +194,14 @@ priv enum SrvScenario {
     Stalled,
     Oversize,
     Download { page_path: str, file_target: str },
+    FolderDownload { page_path: str, file_target: str },
+    FileDownload { target: str, expect_mime: str, expect_name: str, expect_body: str },
+    FilePair { target: str, body_len: u64 },
+    MissingFile { target: str, expect_name: str },
+    ShrunkFile { target: str },
 }
 
-priv fn srv_run_scenario(port: u16, scenario: SrvScenario) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock.TestControl } fails { std.Malformed } {
+priv fn srv_run_scenario(port: u16, scenario: SrvScenario, activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock.TestControl } fails { std.Malformed } {
     match scenario {
         .Start => srv_body_start(port)?,
         .Missing => srv_body_missing(port)?,
@@ -197,7 +209,12 @@ priv fn srv_run_scenario(port: u16, scenario: SrvScenario) -> bool needs { std.s
         .NonGet => srv_body_non_get(port)?,
         .Stalled => srv_body_stalled(port)?,
         .Oversize => srv_body_oversize(port)?,
-        .Download { page_path, file_target } => srv_body_download(port, page_path, file_target)?,
+        .Download { page_path, file_target } => srv_body_download(port, page_path, file_target, activity)?,
+        .FolderDownload { page_path, file_target } => srv_body_folder(port, page_path, file_target)?,
+        .FileDownload { target, expect_mime, expect_name, expect_body } => srv_body_file(port, target, expect_mime, expect_name, expect_body, activity)?,
+        .FilePair { target, body_len } => srv_body_pair(port, target, body_len, activity)?,
+        .MissingFile { target, expect_name } => srv_body_missing_file(port, target, expect_name, activity)?,
+        .ShrunkFile { target } => srv_body_shrunk(port, target)?,
     }
 }
 
@@ -206,12 +223,13 @@ priv fn srv_with_server(
     ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
     config: DropServerConfig,
     scenario: SrvScenario,
-) -> bool needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, std.sys.Clock.TestControl } fails { std.Malformed } {
+) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, std.sys.Clock.TestControl } fails { std.Malformed } {
     let BoundServer { listener, port, stop: bound_stop } = bound
     let stop = stop_signal_share(bound_stop)
+    let activity = std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
     let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(0)
     let (outcome, joined_ok): (Result<bool, std.Malformed>, bool) = scope {
-        let task = move fork { srv_serve_from(ch, port, stop_signal_share(bound_stop), ledger.share(), config) }
+        let task = move fork { srv_serve_from(ch, port, stop_signal_share(bound_stop), ledger.share(), activity.share(), config) }
         let sent_ok: bool = match ch.send(move listener) {
             .Ok(()) => true,
             .Err(.Closed { item }) => {
@@ -224,7 +242,7 @@ priv fn srv_with_server(
             },
         }
         let outcome: Result<bool, std.Malformed> = if sent_ok {
-            try { .Ok(srv_run_scenario(port, scenario)?) } catch { err => .Err(err) }
+            try { .Ok(srv_run_scenario(port, scenario, activity)?) } catch { err => .Err(err) }
         } else {
             .Ok(false)
         }
@@ -238,6 +256,7 @@ priv fn srv_with_server(
         (outcome, joined_ok)
     }
     std.sync.Channel.close_drain(move ch) { move item => std.sys.Net.close_quiet(move item) }
+    std.sync.Shared.release_mutex(move activity)
     release_stop_signal(move bound_stop)
     match outcome {
         .Ok(body_ok) => body_ok && joined_ok,
@@ -316,14 +335,93 @@ priv fn srv_body_oversize(port: u16) -> bool needs { std.sys.Net, std.sys.Poll }
         after.starts_with("HTTP/1.1 200") && after.contains("image/svg+xml")
 }
 
-priv fn srv_body_download(port: u16, page_path: str, file_target: str) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.Malformed } {
+priv fn srv_body_download(port: u16, page_path: str, file_target: str, activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.Malformed } {
     let page = srv_request(port, "GET", page_path)?
     let file = srv_request(port, "GET", file_target)?
-    page.starts_with("HTTP/1.1 200") && page.contains("a.txt") && file.starts_with("HTTP/1.1 501")
+    page.starts_with("HTTP/1.1 200") && page.contains("a.txt") &&
+        file.starts_with("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n") &&
+        file.contains("Content-Disposition: attachment; filename=\"a.txt\"; filename*=UTF-8''a.txt\r\n") &&
+        file.contains("Content-Length: 5\r\n") && file.contains("Cache-Control: no-store\r\n") &&
+        file.ends_with("alpha") && srv_log_has(activity, "Download started: a.txt")
+}
+
+priv fn srv_body_folder(port: u16, page_path: str, file_target: str) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.Malformed } {
+    let page = srv_request(port, "GET", page_path)?
+    let file = srv_request(port, "GET", file_target)?
+    page.starts_with("HTTP/1.1 200") && page.contains("folder.tar") && file.starts_with("HTTP/1.1 501")
+}
+
+priv fn srv_body_file(port: u16, target: str, expect_mime: str, expect_name: str, expect_body: str, activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.Malformed } {
+    let resp = srv_request(port, "GET", target)?
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: $expect_mime\r\n"
+    resp.starts_with(head) &&
+        resp.contains("Content-Disposition: attachment; filename=\"$expect_name\"; filename*=UTF-8''$expect_name\r\n") &&
+        resp.contains("Content-Length: ${expect_body.len()}\r\n") &&
+        resp.contains("Cache-Control: no-store\r\n") && resp.ends_with(expect_body) &&
+        srv_log_has(activity, "Download started: $expect_name")
+}
+
+priv fn srv_body_is_repeat(resp: str, body_len: u64) -> bool {
+    let head_end = try { resp.find("\r\n\r\n")? } catch { NotFound { .. } => return false }
+    let start = head_end + 4
+    if resp.len() != start + body_len {
+        return false
+    }
+    let i: u64 = start
+    while i < resp.len() {
+        if resp.byte(i) != 120u8 {
+            return false
+        }
+        i += 1
+    }
+    resp.contains("Content-Length: $body_len\r\n")
+}
+
+priv fn srv_body_pair(port: u16, target: str, body_len: u64, activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.Malformed } {
+    let request: str = "GET $target HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+    let first = srv_connect_and_send(port, std.bytes.of_str(request))
+    let second = srv_connect_and_send(port, std.bytes.of_str(request))
+    match first {
+        .Some(c1) => match second {
+            .Some(c2) => {
+                let (r1, _e1) = try { srv_read_all(c1, 400)? } catch { e => {
+                    std.sys.Net.close_quiet(move c2)
+                    fail e
+                } }
+                let (r2, _e2) = srv_read_all(c2, 400)?
+                srv_body_is_repeat(r1, body_len) && srv_body_is_repeat(r2, body_len) &&
+                    r1.contains("Content-Type: application/octet-stream\r\n") &&
+                    srv_log_has(activity, "Download started: big.bin")
+            },
+            .None => {
+                std.sys.Net.close_quiet(move c1)
+                false
+            },
+        },
+        .None => match second {
+            .Some(c2) => {
+                std.sys.Net.close_quiet(move c2)
+                false
+            },
+            .None => false,
+        },
+    }
+}
+
+priv fn srv_body_missing_file(port: u16, target: str, expect_name: str, activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.Malformed } {
+    let resp = srv_request(port, "GET", target)?
+    resp == "" && !srv_log_has(activity, "Download started: $expect_name")
+}
+
+priv fn srv_body_shrunk(port: u16, target: str) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.Malformed } {
+    let resp = srv_request(port, "GET", target)?
+    let head_end = try { resp.find("\r\n\r\n")? } catch { NotFound { .. } => return false }
+    resp.contains("Content-Length: 9\r\n") && resp.len() == head_end + 4 + 4 && resp.ends_with("root") &&
+        !resp.contains("root file")
 }
 
 test "start returns url and port from bind" {
-    provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live } {
+    provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.SystemEnv } {
         assert server_url("127.0.0.1", 80u16) == "http://127.0.0.1"
         assert server_url("127.0.0.1", 8080u16) == "http://127.0.0.1:8080"
         let ledger = DropLedger.new()?
@@ -340,7 +438,7 @@ test "start returns url and port from bind" {
 }
 
 test "bind picks the next port when the preferred one is in use" {
-    provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live } {
+    provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.SystemEnv } {
         assert bind_error_message(.Failed { port: 80u16 }) == "Failed to start server on port 80"
         assert bind_error_message(.NoAvailablePorts { from: 8080u16 }) ==
             "Failed to start server: no available ports from 8080 to 65535"
@@ -362,7 +460,7 @@ test "bind picks the next port when the preferred one is in use" {
 }
 
 test "stop refuses new requests at once" {
-    provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live } {
+    provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.SystemEnv } {
         let ledger = DropLedger.new()?
         let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
         errdefer { std.sync.Shared.release_mutex(move shared) }
@@ -376,7 +474,7 @@ test "stop refuses new requests at once" {
 }
 
 test "serves a root drop at GET / over the wire" {
-    provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live } {
+    provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.SystemEnv } {
         let ledger = DropLedger.new()?
         ledger.create(srv_content("bedtimestory.txt", "bedtimestory\n"), std.time.millis(300000), .Some(.Root))?
         let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
@@ -389,7 +487,7 @@ test "serves a root drop at GET / over the wire" {
 }
 
 test "non-get and upload answer 404 over the wire" {
-    provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live } {
+    provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.SystemEnv } {
         let ledger = DropLedger.new()?
         let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
         errdefer { std.sync.Shared.release_mutex(move shared) }
@@ -401,7 +499,7 @@ test "non-get and upload answer 404 over the wire" {
 }
 
 test "a stalled client does not hold the server" {
-    provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live } {
+    provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.SystemEnv } {
         let ledger = DropLedger.new()?
         let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
         errdefer { std.sync.Shared.release_mutex(move shared) }
@@ -413,7 +511,7 @@ test "a stalled client does not hold the server" {
 }
 
 test "oversize and malformed heads answer 404 and the server survives" {
-    provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live } {
+    provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.SystemEnv } {
         let ledger = DropLedger.new()?
         let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
         errdefer { std.sync.Shared.release_mutex(move shared) }
@@ -424,8 +522,8 @@ test "oversize and malformed heads answer 404 and the server survives" {
     }
 }
 
-test "a live download answers 501 over the wire for now" {
-    provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live } {
+test "a live download streams bytes over the wire" {
+    provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.SystemEnv } {
         let ledger = DropLedger.new()?
         let drop = ledger.create(srv_content("a.txt", "alpha"), std.time.millis(60000), .None)?
         let addr: DropAddress = drop.address.clone()
@@ -435,6 +533,103 @@ test "a live download answers 501 over the wire for now" {
         let page_path: str = addr.path()
         let file_target: str = "${addr.path()}?download=1"
         let ok: bool = srv_with_server(move bound, shared, srv_config(false, 5000), .Download { page_path: page_path.clone(), file_target: file_target.clone() })?
+        assert ok
+        std.sync.Shared.release_mutex(move shared)
+    }
+}
+
+test "a folder download answers 501 over the wire until tar lands" {
+    provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let ledger = DropLedger.new()?
+        let content = DropContent {
+            file_name: "folder.tar",
+            mime_type: "application/x-tar",
+            size: 5120,
+            source: .FolderNear,
+        }
+        let drop = ledger.create(content, std.time.millis(60000), .None)?
+        let addr: DropAddress = drop.address.clone()
+        let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
+        errdefer { std.sync.Shared.release_mutex(move shared) }
+        let bound = bind_server(0u16)?
+        let page_path: str = addr.path()
+        let file_target: str = "${addr.path()}?download=1"
+        let ok: bool = srv_with_server(move bound, shared, srv_config(false, 5000), .FolderDownload { page_path: page_path.clone(), file_target: file_target.clone() })?
+        assert ok
+        std.sync.Shared.release_mutex(move shared)
+    }
+}
+
+test "a file download streams fresh bytes from disk over the wire" {
+    provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let path = tmp_file("dropwire", "hello.txt")?
+        std.sys.Fs.write(path, std.bytes.of_str("root file"))?
+        let content = load_file(path)?
+        let ledger = DropLedger.new()?
+        let drop = ledger.create(content, std.time.millis(60000), .None)?
+        let addr: DropAddress = drop.address.clone()
+        let target: str = "${addr.path()}?download=1"
+        std.sys.Fs.write(path, std.bytes.of_str("ROOT FILE"))?
+        let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
+        errdefer { std.sync.Shared.release_mutex(move shared) }
+        let bound = bind_server(0u16)?
+        let ok: bool = srv_with_server(move bound, shared, srv_config(false, 5000), .FileDownload { target: target.clone(), expect_mime: "text/plain;charset=utf-8", expect_name: "hello.txt", expect_body: "ROOT FILE" })?
+        assert ok
+        std.sync.Shared.release_mutex(move shared)
+    }
+}
+
+test "parallel downloads of one file stay intact" {
+    provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let path = tmp_file("droptwin", "big.bin")?
+        std.sys.Fs.write(path, srv_repeated_bytes(120u8, 1048576))?
+        let content = load_file(path)?
+        let ledger = DropLedger.new()?
+        let drop = ledger.create(content, std.time.millis(60000), .None)?
+        let addr: DropAddress = drop.address.clone()
+        let target: str = "${addr.path()}?download=1"
+        let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
+        errdefer { std.sync.Shared.release_mutex(move shared) }
+        let bound = bind_server(0u16)?
+        let ok: bool = srv_with_server(move bound, shared, srv_config(false, 5000), .FilePair { target: target.clone(), body_len: 1048576 })?
+        assert ok
+        std.sync.Shared.release_mutex(move shared)
+    }
+}
+
+test "a file that disappears before its download closes the connection" {
+    provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let path = tmp_file("dropgone-srv", "gone.txt")?
+        std.sys.Fs.write(path, std.bytes.of_str("root file"))?
+        let content = load_file(path)?
+        let ledger = DropLedger.new()?
+        let drop = ledger.create(content, std.time.millis(60000), .None)?
+        let addr: DropAddress = drop.address.clone()
+        let target: str = "${addr.path()}?download=1"
+        std.sys.Fs.remove(path)?
+        let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
+        errdefer { std.sync.Shared.release_mutex(move shared) }
+        let bound = bind_server(0u16)?
+        let ok: bool = srv_with_server(move bound, shared, srv_config(false, 5000), .MissingFile { target: target.clone(), expect_name: "gone.txt" })?
+        assert ok
+        std.sync.Shared.release_mutex(move shared)
+    }
+}
+
+test "a file that shrinks after load ends short, never padded" {
+    provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let path = tmp_file("dropshrink", "hello.txt")?
+        std.sys.Fs.write(path, std.bytes.of_str("root file"))?
+        let content = load_file(path)?
+        let ledger = DropLedger.new()?
+        let drop = ledger.create(content, std.time.millis(60000), .None)?
+        let addr: DropAddress = drop.address.clone()
+        let target: str = "${addr.path()}?download=1"
+        std.sys.Fs.write(path, std.bytes.of_str("root"))?
+        let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
+        errdefer { std.sync.Shared.release_mutex(move shared) }
+        let bound = bind_server(0u16)?
+        let ok: bool = srv_with_server(move bound, shared, srv_config(false, 5000), .ShrunkFile { target: target.clone() })?
         assert ok
         std.sync.Shared.release_mutex(move shared)
     }

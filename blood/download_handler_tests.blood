@@ -5,7 +5,14 @@ priv fn named_content(file_name: str, text: str) -> DropContent {
         file_name: file_name.clone(),
         mime_type: "text/plain",
         size: text.len(),
-        bytes: std.bytes.of_str(text),
+        source: .BytesNear { bytes: std.bytes.of_str(text) },
+    }
+}
+
+priv fn page_of(move outcome: ShowOutcome) -> PageResponse {
+    match outcome {
+        .Page(page) => page,
+        .Download(_) => PageResponse { status: 0, content_type: "", body: [], cache_control: false },
     }
 }
 
@@ -30,9 +37,9 @@ test "answers 410 once a known drop has expired" {
         let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
         errdefer { std.sync.Shared.release_mutex(move shared) }
         std.sys.Clock.Test.advance(std.time.millis(5001))
-        assert show_page(shared, addr, false).status == 410
-        assert show_page(shared, addr, true).status == 410
-        assert show_page(shared, slug_address("never-existed"), true).status == 404
+        assert page_of(show(shared, addr, false)).status == 410
+        assert page_of(show(shared, addr, true)).status == 410
+        assert page_of(show(shared, slug_address("never-existed"), true)).status == 404
         std.sync.Shared.release_mutex(move shared)
     }
 }
@@ -44,13 +51,13 @@ test "shows the file name and size on the recipient page" {
             file_name: "notes.txt",
             mime_type: "text/plain",
             size: 2048,
-            bytes: repeated_bytes(120u8, 2048),
+            source: .BytesNear { bytes: repeated_bytes(120u8, 2048) },
         }
         let drop = ledger.create(content, std.time.millis(60000), .None)?
         let addr: DropAddress = drop.address.clone()
         let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
         errdefer { std.sync.Shared.release_mutex(move shared) }
-        let html = handler_body_text(show_page(shared, addr, false))?
+        let html = handler_body_text(page_of(show(shared, addr, false)))?
         assert html.contains("notes.txt")
         assert html.contains("2 KB")
         std.sync.Shared.release_mutex(move shared)
@@ -64,23 +71,58 @@ test "escapes html in file names" {
         let addr: DropAddress = drop.address.clone()
         let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
         errdefer { std.sync.Shared.release_mutex(move shared) }
-        let html = handler_body_text(show_page(shared, addr, false))?
+        let html = handler_body_text(page_of(show(shared, addr, false)))?
         assert !html.contains("<img src=x")
         assert html.contains("&lt;img src=x onerror=alert(1)&gt;.txt")
         std.sync.Shared.release_mutex(move shared)
     }
 }
 
-test "answers 501 for a live download until streaming lands" {
+test "a folder download answers 501 until tar streaming lands" {
+    provide { std.sys.Clock.Test, drop.MovingRandom } {
+        let ledger = DropLedger.new()?
+        let content = DropContent {
+            file_name: "folder.tar",
+            mime_type: "application/x-tar",
+            size: 5120,
+            source: .FolderNear,
+        }
+        let drop = ledger.create(content, std.time.millis(60000), .None)?
+        let addr: DropAddress = drop.address.clone()
+        let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
+        errdefer { std.sync.Shared.release_mutex(move shared) }
+        let resp = page_of(show(shared, addr, true))
+        assert resp.status == 501
+        assert resp.cache_control
+        std.sync.Shared.release_mutex(move shared)
+    }
+}
+
+test "a live download yields a plan and reports to the activity log" {
     provide { std.sys.Clock.Test, drop.MovingRandom } {
         let ledger = DropLedger.new()?
         let drop = ledger.create(named_content("a.txt", "alpha"), std.time.millis(60000), .None)?
         let addr: DropAddress = drop.address.clone()
         let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
         errdefer { std.sync.Shared.release_mutex(move shared) }
-        let resp = show_page(shared, addr, true)
-        assert resp.status == 501
-        assert resp.cache_control
+        match show(shared, addr, true) {
+            .Download(plan) => {
+                assert plan.file_name == "a.txt"
+                assert plan.mime_type == "text/plain"
+                assert plan.size == 5
+                assert plan.log_message == "Download started: a.txt"
+                match plan.source {
+                    .BytesNear { bytes } => assert bytes.len() == 5 && bytes[0] == 97u8,
+                    .FileNear { path: _p } => assert false,
+                    .FolderNear => assert false,
+                }
+            },
+            .Page(page) => assert page.status == 0,
+        }
+        match show(shared, addr, false) {
+            .Page(page) => assert page.status == 200,
+            .Download(_) => assert false,
+        }
         std.sync.Shared.release_mutex(move shared)
     }
 }
@@ -88,10 +130,24 @@ test "answers 501 for a live download until streaming lands" {
 test "sends a utf8 filename that phones keep intact" {
     assert content_disposition("informe año.pdf") ==
         "attachment; filename=\"informe a_o.pdf\"; filename*=UTF-8''informe%20a%C3%B1o.pdf"
+    assert download_head("informe año.pdf", "application/pdf", 1).contains("filename*=UTF-8''informe%20a%C3%B1o.pdf")
     assert content_disposition("hello.txt") == "attachment; filename=\"hello.txt\"; filename*=UTF-8''hello.txt"
     assert content_disposition("café.txt") == "attachment; filename=\"caf_.txt\"; filename*=UTF-8''caf%C3%A9.txt"
     assert content_disposition("a \"b\".txt") == "attachment; filename=\"a _b_.txt\"; filename*=UTF-8''a%20%22b%22.txt"
     assert content_disposition("あ.txt") == "attachment; filename=\"_.txt\"; filename*=UTF-8''%E3%81%82.txt"
+}
+
+test "astral characters fold to one underscore per utf16 code unit" {
+    assert content_disposition("a😀b.txt") ==
+        "attachment; filename=\"a__b.txt\"; filename*=UTF-8''a%F0%9F%98%80b.txt"
+}
+
+test "file names cannot inject headers" {
+    assert content_disposition("x\r\nInjected: evil.txt") ==
+        "attachment; filename=\"x__Injected: evil.txt\"; filename*=UTF-8''x%0D%0AInjected%3A%20evil.txt"
+    let head = download_head("x\r\nInjected: evil.txt", "text/plain", 1)
+    assert !head.contains("\r\nInjected:")
+    assert head.contains("%0D%0AInjected%3A")
 }
 
 test "download head exact" {

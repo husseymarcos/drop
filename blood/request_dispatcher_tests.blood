@@ -12,6 +12,13 @@ priv fn dispatch_config(accepts_uploads: bool) -> DispatchConfig {
     DispatchConfig { accepts_uploads: accepts_uploads, root_expires_at: root_expiry() }
 }
 
+priv fn dispatch_page_of(move outcome: DispatchOutcome) -> PageResponse {
+    match outcome {
+        .Page(page) => page,
+        .Download(_) => PageResponse { status: 0, content_type: "", body: [], cache_control: false },
+    }
+}
+
 priv fn body_text(resp: PageResponse) -> str fails { std.Malformed } {
     let view = std.text.from_utf8_slice(resp.body.view_of())?
     view.clone()
@@ -63,22 +70,22 @@ test "dispatches public static and unsupported requests" {
         let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
         errdefer { std.sync.Shared.release_mutex(move shared) }
         let config = dispatch_config(true)
-        let root = dispatch(shared, config, http.Method.Get, "/")
+        let root = dispatch_page_of(dispatch(shared, config, http.Method.Get, "/"))
         assert root.status == 200
         assert root.content_type == "text/html; charset=utf-8"
         assert root.cache_control
-        let css = dispatch(shared, config, http.Method.Get, "/_/ticket.css")
+        let css = dispatch_page_of(dispatch(shared, config, http.Method.Get, "/_/ticket.css"))
         assert css.status == 200
         assert css.content_type == "text/css; charset=utf-8"
         assert !css.cache_control
         assert body_text(css)?.contains("--sky")
-        let script = dispatch(shared, config, http.Method.Get, "/_/countdown.js")
+        let script = dispatch_page_of(dispatch(shared, config, http.Method.Get, "/_/countdown.js"))
         assert script.status == 200
         assert script.content_type == "application/javascript; charset=utf-8"
-        let missing = dispatch(shared, config, http.Method.Get, "/missing")
+        let missing = dispatch_page_of(dispatch(shared, config, http.Method.Get, "/missing"))
         assert missing.status == 404
         assert missing.cache_control
-        let unsupported = dispatch(shared, config, http.Method.Post, "/")
+        let unsupported = dispatch_page_of(dispatch(shared, config, http.Method.Post, "/"))
         assert unsupported.status == 404
         std.sync.Shared.release_mutex(move shared)
     }
@@ -89,7 +96,7 @@ test "root page carries the configured expiry" {
         let ledger = DropLedger.new()?
         let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
         errdefer { std.sync.Shared.release_mutex(move shared) }
-        let root = dispatch(shared, dispatch_config(true), http.Method.Get, "/")
+        let root = dispatch_page_of(dispatch(shared, dispatch_config(true), http.Method.Get, "/"))
         assert body_text(root)?.contains("data-expires-at=\"2030-01-01T00:00:00.000Z\"")
         std.sync.Shared.release_mutex(move shared)
     }
@@ -100,7 +107,7 @@ test "serves the brand favicon that every page links to" {
         let ledger = DropLedger.new()?
         let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
         errdefer { std.sync.Shared.release_mutex(move shared) }
-        let favicon = dispatch(shared, dispatch_config(true), http.Method.Get, "/_/favicon.svg")
+        let favicon = dispatch_page_of(dispatch(shared, dispatch_config(true), http.Method.Get, "/_/favicon.svg"))
         assert favicon.status == 200
         assert favicon.content_type == "image/svg+xml"
         assert body_text(favicon)?.contains("<svg")
@@ -124,17 +131,17 @@ test "serves every asset the pages ask for" {
         collect_assets(render_template(.Download, empty_context()), mut paths)
         collect_assets(render_template(.Expired, empty_context()), mut paths)
         collect_assets(render_template(.NotFound, empty_context()), mut paths)
-        let fonts = dispatch(shared, config, http.Method.Get, "/_/fonts.css")
+        let fonts = dispatch_page_of(dispatch(shared, config, http.Method.Get, "/_/fonts.css"))
         collect_assets(body_text(fonts)?, mut paths)
         assert paths.contains("/_/ticket.css")
         assert paths.contains("/_/upload.js")
         assert paths.contains("/_/fonts/fredoka.woff2")
         for p in paths.view_of() {
-            let resp = dispatch(shared, config, http.Method.Get, p)
+            let resp = dispatch_page_of(dispatch(shared, config, http.Method.Get, p))
             assert resp.status == 200
             assert resp.body.len() > 0
         }
-        let fredoka = dispatch(shared, config, http.Method.Get, "/_/fonts/fredoka.woff2")
+        let fredoka = dispatch_page_of(dispatch(shared, config, http.Method.Get, "/_/fonts/fredoka.woff2"))
         assert fredoka.content_type == "font/woff2"
         std.sync.Shared.release_mutex(move shared)
     }
@@ -145,9 +152,9 @@ test "keeps the upload path closed unless uploads land" {
         let ledger = DropLedger.new()?
         let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
         errdefer { std.sync.Shared.release_mutex(move shared) }
-        assert dispatch(shared, dispatch_config(false), http.Method.Get, "/").status == 404
-        assert dispatch(shared, dispatch_config(false), http.Method.Post, "/_/upload").status == 404
-        assert dispatch(shared, dispatch_config(true), http.Method.Post, "/_/upload").status == 404
+        assert dispatch_page_of(dispatch(shared, dispatch_config(false), http.Method.Get, "/")).status == 404
+        assert dispatch_page_of(dispatch(shared, dispatch_config(false), http.Method.Post, "/_/upload")).status == 404
+        assert dispatch_page_of(dispatch(shared, dispatch_config(true), http.Method.Post, "/_/upload")).status == 404
         std.sync.Shared.release_mutex(move shared)
     }
 }
@@ -159,13 +166,13 @@ test "serves a root drop at the root path instead of the landing page" {
             file_name: "bedtimestory.txt",
             mime_type: "text/plain",
             size: 13u64,
-            bytes: std.bytes.of_str("bedtimestory\n"),
+            source: .BytesNear { bytes: std.bytes.of_str("bedtimestory\n") },
         }
         let drop = ledger.create(content, std.time.millis(300000), .Some(.Root))?
         assert drop.address == .Root
         let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
         errdefer { std.sync.Shared.release_mutex(move shared) }
-        let root = dispatch(shared, dispatch_config(true), http.Method.Get, "/")
+        let root = dispatch_page_of(dispatch(shared, dispatch_config(true), http.Method.Get, "/"))
         assert root.status == 200
         let root_text: str = body_text(root)?
         assert root_text.contains("bedtimestory")
@@ -181,19 +188,23 @@ test "download query honors the first download value" {
             file_name: "a.txt",
             mime_type: "text/plain",
             size: 1u64,
-            bytes: std.bytes.of_str("x"),
+            source: .BytesNear { bytes: std.bytes.of_str("x") },
         }
         let drop = ledger.create(content, std.time.millis(60000), .None)?
         let addr: DropAddress = drop.address.clone()
         let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
         errdefer { std.sync.Shared.release_mutex(move shared) }
         let config = dispatch_config(false)
-        let page = dispatch(shared, config, http.Method.Get, "${addr.path()}?download=0&download=1")
+        let page = dispatch_page_of(dispatch(shared, config, http.Method.Get, "${addr.path()}?download=0&download=1"))
         assert page.status == 200
-        let file = dispatch(shared, config, http.Method.Get, "${addr.path()}?download=1")
-        assert file.status == 501
-        let mixed = dispatch(shared, config, http.Method.Get, "${addr.path()}?x=1&download=1")
-        assert mixed.status == 501
+        match dispatch(shared, config, http.Method.Get, "${addr.path()}?download=1") {
+            .Download(plan) => assert plan.file_name == "a.txt" && plan.size == 1,
+            .Page(page) => assert page.status == 0,
+        }
+        match dispatch(shared, config, http.Method.Get, "${addr.path()}?x=1&download=1") {
+            .Download(plan) => assert plan.file_name == "a.txt",
+            .Page(page) => assert page.status == 0,
+        }
         std.sync.Shared.release_mutex(move shared)
     }
 }
