@@ -62,7 +62,7 @@ build that does not run fails the release:
 | Asset | Runner | Notes |
 |---|---|---|
 | `drop-darwin-arm64` | `macos-latest` | Ad-hoc signed (macOS kills unsigned binaries), as in the Bun workflow. |
-| `drop-linux-x64` | `ubuntu-latest` | Built with `BLOOD_CPU=generic` (see limits below). Also smoke-tested under qemu with a no-AVX2 CPU model, and run through the full contract suite. |
+| `drop-linux-x64` | `ubuntu-latest` | Built with `BLOOD_CPU=generic` (see limits below), and run through the full contract suite. The no-AVX2 qemu check is verified locally, not gated in CI — see limits below. |
 | `drop-linux-arm64` | `ubuntu-24.04-arm` | Native arm64 build and smoke. #34 could only cross-build this with a hand-assembled sysroot and smoke-test under qemu; the CI job replaces that. |
 
 Smoke per artifact: `--version` and `-v` equal the `package.json`
@@ -86,11 +86,28 @@ both workflows and `blood/AGENTS.md` together.
   measured in #34 (the test host had 2.43).
 - **Linux x64 ships the `generic` build, not the AVX2 default.** Blood's
   default Linux x64 target is x86-64-v3 (AVX2/BMI2). The published asset
-  sets `BLOOD_CPU=generic` so it runs on pre-AVX2 CPUs too, preserving
-  the Bun baseline build's reach. #34 verified the generic build under a
-  no-AVX2 qemu CPU model; CI repeats that smoke and runs the contract
-  suite against the generic binary. The generic build's performance
-  delta versus the AVX2 build is not measured.
+  sets `BLOOD_CPU=generic` so it targets baseline x86_64, preserving the
+  Bun baseline build's reach. Evidence it needs no AVX2: a full
+  instruction inventory of the generic binary contains only SSE/SSE2
+  mnemonics (no VEX-encoded instructions at all), and the exact bytes CI
+  builds were run under qemu `-cpu qemu64` with an extracted qemu-user
+  (the #34 method; both the `amd64` and `amd64v3` qemu builds) —
+  `--version` exit 0. CI runs the contract suite against the generic
+  binary natively. The generic build's performance delta versus the
+  AVX2 build is not measured.
+
+  Why this is not a CI gate: blocking the release on qemu in GitHub CI
+  was tried (#53 runs `v1.1.0-blood.1`–`.5`) and the runner's qemu
+  SIGILLs the generic binary under `-cpu qemu64` while the identical
+  bytes run cleanly under the same qemu builds elsewhere. The captured
+  fault is a VEX instruction (`vpxor xmm0,xmm0,xmm0`, bytes
+  `c5 f9 ef c0`) executing from a shared-library address — the runner's
+  guest glibc selecting an AVX IFUNC variant under qemu64 on its AMD
+  EPYC host (run `51365034349`, `in_asm` tail). Drop's binary contains
+  no VEX instructions, so the gate measured the runner, not the
+  artifact. Revisit if a future runner/qemu/glibc combination makes the
+  check meaningful again; until then, verify a generic candidate
+  locally with an extracted qemu-user as #34 did.
 - **Intel Macs are unsupported.** Blood v0.0.19 has no `macos-x86_64`
   compiler archive, and no Intel build is produced or hardware-tested.
   The Bun workflow's `drop-darwin-x64` asset has no Blood equivalent.
