@@ -24,6 +24,22 @@ priv fn srv_config(accepts_uploads: bool, head_timeout_ms: u64) -> DropServerCon
         max_head_bytes: http.MAX_HEAD,
         head_timeout_ms: head_timeout_ms,
         workers: 8,
+        max_upload_bytes: 1073741824,
+        upload_duration_ns: 60000000000,
+        base_url: "",
+    }
+}
+
+priv fn srv_config_upload(max_bytes: u64) -> DropServerConfig {
+    DropServerConfig {
+        accepts_uploads: true,
+        root_expires_at: std.time.Timestamp { ns: 1893456000000000000 },
+        max_head_bytes: http.MAX_HEAD,
+        head_timeout_ms: 5000,
+        workers: 8,
+        max_upload_bytes: max_bytes,
+        upload_duration_ns: 60000000000,
+        base_url: "",
     }
 }
 
@@ -174,7 +190,7 @@ priv fn srv_serve_from(
     move ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
     move activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
     config: DropServerConfig,
-) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.tasks.Tasks, std.sys.Clock } {
+) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
     let fd = try { ch.recv()? } catch { std.sync.ChannelClosed { .. } => {
         release_stop_signal(move stop)
         std.sync.Shared.release_mutex(move ledger)
@@ -207,6 +223,11 @@ priv enum SrvScenario {
     ShrunkFile { target: str },
     UnlinkedMid { target: str, path: str, body_len: u64 },
     BytesTruncated { target: str },
+    UploadSingle,
+    UploadDeclaredTooLarge,
+    UploadChunked,
+    UploadOverCap,
+    UploadExactSplit,
 }
 
 priv fn srv_run_scenario(port: u16, scenario: SrvScenario, activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock.TestControl } fails { std.Malformed } {
@@ -226,6 +247,11 @@ priv fn srv_run_scenario(port: u16, scenario: SrvScenario, activity: std.sync.Sh
         .ShrunkFile { target } => srv_body_shrunk(port, target)?,
         .UnlinkedMid { target, path, body_len } => srv_body_unlinked(port, target, path, body_len, activity)?,
         .BytesTruncated { target } => srv_body_bytes_truncated(port, target)?,
+        .UploadSingle => srv_body_upload_single(port, activity)?,
+        .UploadDeclaredTooLarge => srv_body_upload_declared(port)?,
+        .UploadChunked => srv_body_upload_chunked(port)?,
+        .UploadOverCap => srv_body_upload_over_cap(port)?,
+        .UploadExactSplit => srv_body_upload_exact_split(port)?,
     }
 }
 
@@ -234,7 +260,7 @@ priv fn srv_with_server(
     ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
     config: DropServerConfig,
     scenario: SrvScenario,
-) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, std.sys.Clock.TestControl } fails { std.Malformed } {
+) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.sys.Clock.TestControl } fails { std.Malformed } {
     let BoundServer { listener, port, stop: bound_stop } = bound
     let stop = stop_signal_share(bound_stop)
     let activity = std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
@@ -294,7 +320,8 @@ priv fn srv_body_non_get(port: u16) -> bool needs { std.sys.Net, std.sys.Poll } 
     let posted = srv_request(port, "POST", "/")?
     let upload = srv_request(port, "POST", "/_/upload")?
     posted.starts_with("HTTP/1.1 404") && posted.contains("Nothing at this link") &&
-        posted.contains("Cache-Control: no-store\r\n") && upload.starts_with("HTTP/1.1 404")
+        posted.contains("Cache-Control: no-store\r\n") && upload.starts_with("HTTP/1.1 400") &&
+        upload.contains("Malformed upload")
 }
 
 priv fn srv_body_stalled(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock.TestControl } fails { std.Malformed } {
@@ -506,6 +533,166 @@ priv fn srv_body_bytes_truncated(port: u16, target: str) -> bool needs { std.sys
     resp.contains("Content-Length: 2\r\n") && resp.len() == head_end + 4 + 2 && resp.ends_with("ab")
 }
 
+priv fn srv_log_prefix(activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>, prefix: str) -> bool {
+    activity.with_mutex { v => {
+        let found = false
+        for m in v.view_of() {
+            if m.starts_with(prefix) {
+                found = true
+            }
+        }
+        found
+    } }
+}
+
+priv fn srv_multipart_single() -> str {
+    "------srvtest\r\nContent-Disposition: form-data; name=\"file\"; filename=\"up.txt\"\r\nContent-Type: text/plain\r\n\r\nhello-upload\r\n------srvtest--\r\n"
+}
+
+priv fn srv_upload_request(body: str) -> Vec<u8> {
+    std.bytes.of_str("POST /_/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary=----srvtest\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+}
+
+priv fn srv_json_path(resp: str) -> str {
+    let needle: str = "\"path\":\""
+    let at = try { resp.find(needle)? } catch { NotFound { .. } => return "" }
+    let start = at + needle.len()
+    let end: u64 = start
+    while end < resp.len() && resp.byte(end) != 34 {
+        end += 1
+    }
+    if end <= start {
+        ""
+    } else {
+        resp[start..end].clone()
+    }
+}
+
+priv fn srv_hex(n: u64) -> str {
+    if n == 0 {
+        return "0"
+    }
+    let digits: Vec<u8> = []
+    let left: u64 = n
+    while left > 0 {
+        let d: u8 = (left % 16).to_u8()
+        digits.push(if d < 10 { 48 + d } else { 87 + d })
+        left /= 16
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = digits.len()
+    while i > 0 {
+        out.push_byte(digits[i - 1])
+        i -= 1
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "0" }
+}
+
+priv fn srv_body_upload_single(port: u16, activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.Malformed } {
+    let resp = srv_request_raw(port, srv_upload_request(srv_multipart_single()))?
+    let path: str = srv_json_path(resp)
+    if !resp.starts_with("HTTP/1.1 200") || path.is_empty() {
+        return false
+    }
+    resp.contains("\"fileName\":\"up.txt\"") && resp.contains("\"fileSize\":12") &&
+        resp.contains("\"mimeType\":\"text/plain\"") && resp.contains("application/json; charset=utf-8") &&
+        !path.is_empty() && srv_log_prefix(activity, "Received up.txt (12 Bytes): /")
+}
+
+priv fn srv_body_upload_declared(port: u16) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.Malformed } {
+    let head: str = "POST /_/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary=----srvtest\r\nContent-Length: 5242880\r\n\r\n"
+    let refused = srv_request_raw(port, std.bytes.of_str(head))?
+    let after = srv_request(port, "GET", "/_/ticket.css")?
+    refused.starts_with("HTTP/1.1 413") && refused.contains("Upload exceeds the 1 KB limit") &&
+        after.starts_with("HTTP/1.1 200")
+}
+
+priv fn srv_body_upload_chunked(port: u16) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.Malformed } {
+    let body: str = srv_multipart_single()
+    let cut: u64 = 19
+    let first: str = body[0..cut].clone()
+    let second: str = body[cut..body.len()].clone()
+    let req: str = "POST /_/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary=----srvtest\r\nTransfer-Encoding: chunked\r\n\r\n${srv_hex(first.len())}\r\n$first\r\n${srv_hex(second.len())}\r\n$second\r\n0\r\n\r\n"
+    let resp = srv_request_raw(port, std.bytes.of_str(req))?
+    resp.starts_with("HTTP/1.1 200") && resp.contains("\"fileName\":\"up.txt\"")
+}
+
+priv fn srv_body_upload_over_cap(port: u16) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.Malformed } {
+    let payload = std.bytes.Bytes.new()
+    payload.push_str("------srvtest\r\nContent-Disposition: form-data; name=\"file\"; filename=\"big.txt\"\r\nContent-Type: text/plain\r\n\r\n")
+    payload.push_bytes(srv_repeated_bytes(121u8, 5000).view_of())
+    let req: str = "POST /_/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary=----srvtest\r\nTransfer-Encoding: chunked\r\n\r\n${srv_hex(payload.len())}\r\n"
+    match srv_connect(port) {
+        .Some(conn) => {
+            if !srv_send_bytes(conn, std.bytes.of_str(req).view_of()) {
+                std.sys.Net.close_quiet(move conn)
+                return false
+            }
+            if !srv_send_bytes(conn, payload.view_of()) {
+                std.sys.Net.close_quiet(move conn)
+                return false
+            }
+            let (resp, _eof) = srv_read_all(conn, 100)?
+            resp.starts_with("HTTP/1.1 413") && resp.contains("Upload exceeds the 1 KB limit")
+        },
+        .None => false,
+    }
+}
+
+priv fn srv_with_upload_server(max_bytes: u64, scenario: SrvScenario) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.sys.Clock.TestControl } fails { std.Malformed, std.sys.IoError, BindError } {
+    let ledger = DropLedger.new()?
+    let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
+    errdefer { std.sync.Shared.release_mutex(move shared) }
+    let bound = bind_server(0u16)?
+    let ok: bool = srv_with_server(move bound, shared, srv_config_upload(max_bytes), scenario)?
+    std.sync.Shared.release_mutex(move shared)
+    ok
+}
+
+priv fn srv_body_upload_exact_split(port: u16) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.Malformed } {
+    let payload = std.bytes.Bytes.new()
+    payload.push_str("------srvtest\r\nContent-Disposition: form-data; name=\"file\"; filename=\"big.txt\"\r\nContent-Type: text/plain\r\n\r\n")
+    payload.push_bytes(srv_repeated_bytes(121u8, 1024).view_of())
+    payload.push_str("\r\n------srvtest--\r\n")
+    let body: str = try { payload.to_str()? } catch { std.Malformed { .. } => return false }
+    let split: u64 = body.len() - 10
+    let first: str = body[0..split].clone()
+    let second: str = body[split..body.len()].clone()
+    let req: str = "POST /_/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary=----srvtest\r\nTransfer-Encoding: chunked\r\n\r\n${srv_hex(first.len())}\r\n$first\r\n${srv_hex(second.len())}\r\n$second\r\n0\r\n\r\n"
+    let resp = srv_request_raw(port, std.bytes.of_str(req))?
+    resp.starts_with("HTTP/1.1 200") && resp.contains("\"fileName\":\"big.txt\"") && resp.contains("\"fileSize\":1024")
+}
+
+test "uploads one file over the wire in receive mode" {
+    provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        assert srv_with_upload_server(1048576, .UploadSingle)?
+    }
+}
+
+test "refuses a declared length over the cap before reading the body" {
+    provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        assert srv_with_upload_server(1024, .UploadDeclaredTooLarge)?
+    }
+}
+
+test "accepts a chunked upload over the wire" {
+    provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        assert srv_with_upload_server(1048576, .UploadChunked)?
+    }
+}
+
+test "answers 413 mid-stream once a chunked upload passes the cap" {
+    provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        assert srv_with_upload_server(1024, .UploadOverCap)?
+    }
+}
+
+test "accepts an exactly-at-cap upload split inside the closing boundary" {
+    provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        assert srv_with_upload_server(1024, .UploadExactSplit)?
+    }
+}
+
 test "start returns url and port from bind" {
     provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.SystemEnv } {
         assert server_url("127.0.0.1", 80u16) == "http://127.0.0.1"
@@ -572,7 +759,7 @@ test "serves a root drop at GET / over the wire" {
     }
 }
 
-test "non-get and upload answer 404 over the wire" {
+test "non-get answers 404 and a bare upload answers 400 over the wire" {
     provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.SystemEnv } {
         let ledger = DropLedger.new()?
         let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)

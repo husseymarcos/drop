@@ -110,6 +110,52 @@ pub fn Parser.feed(mut p: Parser, chunk: [u8]) -> Vec<Part> fails { MultipartErr
     out
 }
 
+/// Whether the part currently being read is a file part (`file` with a
+/// filename), so callers can enforce caps on file bytes mid-stream.
+pub fn Parser.current_is_file(p: Parser) -> bool {
+    p.cur_name == "file" && p.cur_filename is .Some(_)
+}
+
+/// Confirmed payload bytes of the current part received so far: in a
+/// part body, everything except a trailing fragment that could still
+/// turn out to be the boundary needle; in the tail state, the bytes
+/// before the needle that ends the part. Zero outside a part body, so
+/// an exactly-at-cap upload is never refused for boundary bytes.
+pub fn Parser.current_body_len(p: Parser) -> u64 {
+    if p.state is .Body {
+        confirmed_body_len(p)
+    } else if p.state is .Tail && p.tail_from_body {
+        p.needle_start
+    } else {
+        0
+    }
+}
+
+priv fn confirmed_body_len(p: Parser) -> u64 {
+    let total: u64 = p.cur_body.len()
+    let max_suffix: u64 = if p.needle.len() > 1 { p.needle.len() - 1 } else { 0 }
+    let cap: u64 = if total < max_suffix { total } else { max_suffix }
+    let k: u64 = cap
+    while k > 0 {
+        if suffix_is_prefix(p.cur_body.view_of(), total - k, p.needle.view_of(), k) {
+            return total - k
+        }
+        k -= 1
+    }
+    total
+}
+
+priv fn suffix_is_prefix(body: [u8], from: u64, needle: [u8], count: u64) -> bool {
+    let i: u64 = 0
+    while i < count {
+        if body[from + i] != needle[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
 pub fn Parser.finish(mut p: Parser) -> Vec<Part> fails { MultipartError } {
     let out: Vec<Part> = []
     if p.state is .Done {
@@ -822,6 +868,10 @@ priv fn hex_val(c: u8) -> Option<u64> {
     }
 }
 
+/// Decodes only the percent-escapes browsers emit for quote, CR and LF
+/// inside quoted filename parameters. Intentional difference from the
+/// Bun reference, which preserves a literal `%22` in filenames: decoded
+/// names match what the uploading browser meant (see #27 tests).
 priv fn pct_unescape(s: str) -> str {
     let d = std.bytes.of_str(s)
     let out = std.bytes.Bytes.new()

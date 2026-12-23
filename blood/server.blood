@@ -62,25 +62,38 @@ priv fn registry_remove(s: StopSignal, raw: i32) {
 }
 
 /// Knobs for one server: receive mode, the landing page expiry, the request
-/// head cap, how long a whole head may take to arrive, and the worker pool
-/// size. Defaults mirror `http.ConnLimits` and `http.Config` (8 KiB head,
-/// 60 s for the whole request) with 64 workers, as in the spike.
-@derive(Copy)
+/// head cap, how long a whole head may take to arrive, the worker pool size,
+/// and the upload terms (cap, drop lifetime, and the advertised base URL
+/// the activity log prints next to each received file). Defaults mirror
+/// `http.ConnLimits` and `http.Config` (8 KiB head, 60 s for the whole
+/// request) with 64 workers, as in the spike.
 pub struct DropServerConfig {
     pub accepts_uploads: bool,
     pub root_expires_at: std.time.Timestamp,
     pub max_head_bytes: u64,
     pub head_timeout_ms: u64,
     pub workers: u64,
+    pub max_upload_bytes: u64,
+    pub upload_duration_ns: u64,
+    pub base_url: str,
 }
 
-pub fn server_config(accepts_uploads: bool, root_expires_at: std.time.Timestamp) -> DropServerConfig {
+pub fn server_config(
+    accepts_uploads: bool,
+    root_expires_at: std.time.Timestamp,
+    max_upload_bytes: u64,
+    upload_duration_ns: u64,
+    move base_url: str,
+) -> DropServerConfig {
     DropServerConfig {
         accepts_uploads: accepts_uploads,
         root_expires_at: root_expires_at,
         max_head_bytes: http.MAX_HEAD,
         head_timeout_ms: 60000,
         workers: 64,
+        max_upload_bytes: max_upload_bytes,
+        upload_duration_ns: upload_duration_ns,
+        base_url: base_url,
     }
 }
 
@@ -172,7 +185,7 @@ pub fn serve(
     ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
     activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
     config: DropServerConfig,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     let BoundServer { listener, port: _port, stop } = bound
     errdefer { release_stop_signal(move stop) }
     run(move listener, ledger, activity, config, stop)?
@@ -185,7 +198,7 @@ priv fn run(
     activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
     config: DropServerConfig,
     stop: StopSignal,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     errdefer { std.sys.Net.close_quiet(move listener) }
     let poller = std.sys.Poll.open()?
     errdefer { let _closed = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false } }
@@ -196,7 +209,7 @@ priv fn run(
     let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
     scope {
         for _wi in 0..worker_count {
-            tasks.push(move fork { worker(ch, ledger.share(), activity.share(), config, stop_signal_share(stop)) })
+            tasks.push(move fork { worker(ch, ledger.share(), activity.share(), config.clone(), stop_signal_share(stop)) })
         }
         let loop_stop = stop_signal_share(stop)
         loop {
@@ -243,7 +256,7 @@ priv fn worker(
     move activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
     config: DropServerConfig,
     move stop: StopSignal,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     loop {
         let pair = try { ch.recv()? } catch { std.sync.ChannelClosed { .. } => {
             std.sync.Shared.release_mutex(move ledger)
@@ -276,23 +289,29 @@ priv fn handle_conn(
     stop: StopSignal,
     raw: i32,
     deadline: u64,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let buf = std.bytes.Bytes.new()
     let scan: u64 = 0
     let limits = http.ConnLimits { max_head: config.max_head_bytes, max_headers: http.MAX_HEADERS, max_body: 0 }
-    let head: Option<(http.Method, str)> = .None
+    let head: Option<(http.Method, str, u64, bool, bool, Option<str>, u64)> = .None
     let refused = false
     let peer_gone = false
     loop {
         match http.next_head(buf.view_of(), mut scan, limits) {
-            http.HeadStep.Whole { head: h, end: _e } => {
+            http.HeadStep.Whole { head: h, end: head_end } => {
                 if std.sys.Clock.now() > deadline {
                     peer_gone = true
                 } else {
                     let raw_path: str = http.path(buf.view_of(), h)
                     let query: str = http.query_text(buf.view_of(), h)
                     let target: str = if query.is_empty() { raw_path } else { "$raw_path?$query" }
-                    head = .Some((h.method, target))
+                    let upload_shaped: bool = h.method == http.Method.Post && config.accepts_uploads && path_of_target(target.clone()) == "/_/upload"
+                    let content_type: Option<str> = if upload_shaped {
+                        header_value(buf.view_range(0, head_end), "content-type")
+                    } else {
+                        .None
+                    }
+                    head = .Some((h.method, target, h.content_length, h.chunked, h.expect_continue, content_type, head_end))
                 }
                 break
             },
@@ -341,14 +360,21 @@ priv fn handle_conn(
     if !peer_gone {
         match head {
             .Some(pair) => {
-                let (method, target) = pair
-                let dispatch_config = DispatchConfig {
-                    accepts_uploads: config.accepts_uploads,
-                    root_expires_at: config.root_expires_at,
-                }
-                match dispatch(ledger, dispatch_config, method, target) {
-                    .Page(resp) => write_response(conn, resp, method != http.Method.Head),
-                    .Download(plan) => stream_download(conn, move plan, activity, stop),
+                let (method, target, content_length, chunked, expect_continue, content_type, head_end) = pair
+                let is_upload = method == http.Method.Post && path_of_target(target.clone()) == "/_/upload"
+                if is_upload && config.accepts_uploads {
+                    let leftover = std.bytes.Bytes.new()
+                    leftover.push_bytes(buf.view_range(head_end, buf.len()))
+                    handle_upload_conn(conn, ledger, activity, config, stop, content_length, chunked, expect_continue, content_type, move leftover)
+                } else {
+                    let dispatch_config = DispatchConfig {
+                        accepts_uploads: config.accepts_uploads,
+                        root_expires_at: config.root_expires_at,
+                    }
+                    match dispatch(ledger, dispatch_config, method, target) {
+                        .Page(resp) => write_response(conn, resp, method != http.Method.Head),
+                        .Download(plan) => stream_download(conn, move plan, activity, stop),
+                    }
                 }
             },
             .None => {
@@ -360,6 +386,433 @@ priv fn handle_conn(
     }
     registry_remove(stop, raw)
     std.sys.Net.close_quiet(move conn)
+}
+
+priv enum BodyEnd {
+    Done(Vec<drop.multipart.Part>),
+    Malformed,
+    TooLarge,
+    Gone,
+}
+
+@derive(Copy)
+priv enum ChunkStep {
+    Size,
+    Data(u64),
+    AfterData,
+    Trailers,
+}
+
+/// Answers one upload request: a declared length past the cap is refused
+/// with 413 before any body byte is read, anything else streams through
+/// the multipart parser in memory and stops at the cap. Uploads never
+/// touch disk.
+priv fn handle_upload_conn(
+    conn: std.os.Fd,
+    ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
+    activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    config: DropServerConfig,
+    stop: StopSignal,
+    content_length: u64,
+    chunked: bool,
+    expect_continue: bool,
+    content_type: Option<str>,
+    move inbox: std.bytes.Bytes,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let max_bytes: u64 = config.max_upload_bytes
+    if !chunked && content_length > max_bytes {
+        write_response(conn, upload_too_large_response(max_bytes), true)
+        return
+    }
+    let ctype: str = match content_type {
+        .Some(v) => v,
+        .None => {
+            write_response(conn, upload_malformed_response(), true)
+            return
+        },
+    }
+    let parser_result: Result<drop.multipart.Parser, drop.multipart.MultipartError> = try {
+        .Ok(drop.multipart.Parser.new(ctype, upload_limits(max_bytes))?)
+    } catch {
+        e => .Err(e),
+    }
+    let parser = match parser_result {
+        .Ok(p) => p,
+        .Err(.Malformed) => {
+            write_response(conn, upload_malformed_response(), true)
+            return
+        },
+        .Err(.TooLarge) => {
+            write_response(conn, upload_too_large_response(max_bytes), true)
+            return
+        },
+    }
+    if expect_continue && !resp_send_text(conn, "HTTP/1.1 100 Continue\r\n\r\n") {
+        return
+    }
+    let outcome: BodyEnd = if chunked {
+        read_chunked(conn, mut parser, stop, config.head_timeout_ms, max_bytes, move inbox)
+    } else {
+        read_sized(conn, mut parser, content_length, stop, config.head_timeout_ms, max_bytes, move inbox)
+    }
+    match outcome {
+        .Done(parts) => {
+            let cfg = UploadConfig { duration: std.time.nanos(config.upload_duration_ns), max_bytes: max_bytes }
+            let result = create_upload(ledger, cfg, parts)
+            match result.log_message.clone() {
+                .Some(prefix) => {
+                    let path: str = result.path.clone() ?? ""
+                    log_activity(activity, "$prefix: ${config.base_url}$path")
+                },
+                .None => {},
+            }
+            write_response(conn, result.response, true)
+        },
+        .Malformed => write_response(conn, upload_malformed_response(), true),
+        .TooLarge => write_response(conn, upload_too_large_response(max_bytes), true),
+        .Gone => {},
+    }
+}
+
+priv fn feed_parts(
+    mut parser: drop.multipart.Parser,
+    chunk: [u8],
+    mut parts: Vec<drop.multipart.Part>,
+) -> Option<drop.multipart.MultipartError> {
+    let step: Result<Vec<drop.multipart.Part>, drop.multipart.MultipartError> = try {
+        .Ok(parser.feed(chunk)?)
+    } catch {
+        e => .Err(e),
+    }
+    match step {
+        .Ok(out) => {
+            for part in move out {
+                parts.push(part)
+            }
+            .None
+        },
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn tally_files(
+    parts: Vec<drop.multipart.Part>,
+    mut counted: u64,
+    mut completed: u64,
+) -> (u64, u64) {
+    while counted < parts.len() {
+        match parts.get_view(counted) {
+            .Some(part) => {
+                if part.name == "file" && part.filename is .Some(_) {
+                    completed += part.body.len()
+                }
+            },
+            .None => {},
+        }
+        counted += 1
+    }
+    (counted, completed)
+}
+
+/// Updates the completed file-byte tally from newly emitted parts and
+/// reports whether completed plus in-flight file bytes pass the cap, so
+/// an upload stops mid-stream instead of only at its end.
+priv fn past_file_cap(
+    parser: drop.multipart.Parser,
+    parts: Vec<drop.multipart.Part>,
+    mut counted: u64,
+    mut completed: u64,
+    cap: u64,
+) -> (u64, u64, bool) {
+    let (counted2, completed2) = tally_files(parts, mut counted, mut completed)
+    let inflight: u64 = if parser.current_is_file() { parser.current_body_len() } else { 0 }
+    let over: bool = if completed2 > cap {
+        true
+    } else {
+        inflight > cap - completed2
+    }
+    (counted2, completed2, over)
+}
+
+priv fn finish_body(
+    mut parser: drop.multipart.Parser,
+    mut parts: Vec<drop.multipart.Part>,
+) -> BodyEnd {
+    let rest = try { parser.finish()? } catch {
+        drop.multipart.MultipartError.Malformed => return .Malformed,
+        drop.multipart.MultipartError.TooLarge => return .TooLarge,
+    }
+    for part in move rest {
+        parts.push(part)
+    }
+    .Done(std.mem.take(mut parts))
+}
+
+/// One poll-and-recv: 0 (returned through the buffer) when bytes landed,
+/// 1 when nothing arrived yet, 2 when the peer is gone, the server stops,
+/// or the idle deadline passed.
+priv fn recv_more(
+    conn: std.os.Fd,
+    mut buffered: std.bytes.Bytes,
+    stop: StopSignal,
+    deadline: u64,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if stop_is_set(stop) {
+        return 2
+    }
+    let now: u64 = std.sys.Clock.now()
+    if now >= deadline {
+        return 2
+    }
+    let remaining_ns: u64 = deadline - now
+    let poll_cap_ns: u64 = if remaining_ns < 50000000 { remaining_ns } else { 50000000 }
+    match poll_readable(conn, poll_cap_ns) {
+        .None => 2,
+        .Some(ready) => {
+            if stop_is_set(stop) {
+                2
+            } else if ready {
+                let n = try { std.sys.Net.recv_upto(conn, mut buffered, 65536)? } catch { std.sys.IoError { .. } => 0 }
+                if n == 0 { 2 } else { 0 }
+            } else {
+                1
+            }
+        },
+    }
+}
+
+priv fn read_sized(
+    conn: std.os.Fd,
+    mut parser: drop.multipart.Parser,
+    total: u64,
+    stop: StopSignal,
+    idle_ms: u64,
+    cap: u64,
+    move buffered: std.bytes.Bytes,
+) -> BodyEnd needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let parts: Vec<drop.multipart.Part> = []
+    let counted: u64 = 0
+    let completed: u64 = 0
+    let remaining: u64 = total
+    let deadline: u64 = head_deadline(std.sys.Clock.now(), idle_ms)
+    while remaining > 0 {
+        if buffered.len() > 0 {
+            let take: u64 = if remaining < buffered.len() { remaining } else { buffered.len() }
+            match feed_parts(mut parser, buffered.view_range(0, take), mut parts) {
+                .Some(.TooLarge) => return .TooLarge,
+                .Some(.Malformed) => return .Malformed,
+                .None => {
+                    let (c2, done2, over2) = past_file_cap(parser, parts, mut counted, mut completed, cap)
+                    counted = c2
+                    completed = done2
+                    if over2 {
+                        return .TooLarge
+                    }
+                },
+            }
+            buffered.consume(take)
+            remaining -= take
+            continue
+        }
+        match recv_more(conn, mut buffered, stop, deadline) {
+            0 => deadline = head_deadline(std.sys.Clock.now(), idle_ms),
+            1 => {},
+            _ => return .Gone,
+        }
+    }
+    finish_body(mut parser, mut parts)
+}
+
+priv fn read_chunked(
+    conn: std.os.Fd,
+    mut parser: drop.multipart.Parser,
+    stop: StopSignal,
+    idle_ms: u64,
+    cap: u64,
+    move buffered: std.bytes.Bytes,
+) -> BodyEnd needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let parts: Vec<drop.multipart.Part> = []
+    let counted: u64 = 0
+    let completed: u64 = 0
+    let deadline: u64 = head_deadline(std.sys.Clock.now(), idle_ms)
+    let step: ChunkStep = .Size
+    loop {
+        match step {
+            .Size => {
+                let idx: u64 = std.bytes.find(buffered.view_of(), 0, buffered.len(), b"\r\n")
+                if idx < buffered.len() {
+                    match parse_chunk_size(buffered.view_range(0, idx)) {
+                        .Some(0) => step = .Trailers,
+                        .Some(n) => step = .Data(n),
+                        .None => return .Malformed,
+                    }
+                    buffered.consume(idx + 2)
+                } else {
+                    if buffered.len() > 8192 {
+                        return .Malformed
+                    }
+                    match recv_more(conn, mut buffered, stop, deadline) {
+                        0 => deadline = head_deadline(std.sys.Clock.now(), idle_ms),
+                        1 => {},
+                        _ => return .Gone,
+                    }
+                }
+            },
+            .Data(left) => {
+                if buffered.len() == 0 {
+                    match recv_more(conn, mut buffered, stop, deadline) {
+                        0 => deadline = head_deadline(std.sys.Clock.now(), idle_ms),
+                        1 => {},
+                        _ => return .Gone,
+                    }
+                } else {
+                    let take: u64 = if left < buffered.len() { left } else { buffered.len() }
+                    match feed_parts(mut parser, buffered.view_range(0, take), mut parts) {
+                        .Some(.TooLarge) => return .TooLarge,
+                        .Some(.Malformed) => return .Malformed,
+                        .None => {
+                            let (c2, done2, over2) = past_file_cap(parser, parts, mut counted, mut completed, cap)
+                            counted = c2
+                            completed = done2
+                            if over2 {
+                                return .TooLarge
+                            }
+                        },
+                    }
+                    buffered.consume(take)
+                    let new_left: u64 = left - take
+                    step = if new_left == 0 { .AfterData } else { .Data(new_left) }
+                }
+            },
+            .AfterData => {
+                if buffered.len() >= 2 {
+                    if buffered.byte(0) == 13 && buffered.byte(1) == 10 {
+                        buffered.consume(2)
+                        step = .Size
+                    } else {
+                        return .Malformed
+                    }
+                } else if buffered.len() == 1 && buffered.byte(0) != 13 {
+                    return .Malformed
+                } else {
+                    match recv_more(conn, mut buffered, stop, deadline) {
+                        0 => deadline = head_deadline(std.sys.Clock.now(), idle_ms),
+                        1 => {},
+                        _ => return .Gone,
+                    }
+                }
+            },
+            .Trailers => {
+                let idx: u64 = std.bytes.find(buffered.view_of(), 0, buffered.len(), b"\r\n")
+                if idx < buffered.len() {
+                    buffered.consume(idx + 2)
+                    if idx == 0 {
+                        return finish_body(mut parser, mut parts)
+                    }
+                } else {
+                    if buffered.len() > 65536 {
+                        return .Malformed
+                    }
+                    match recv_more(conn, mut buffered, stop, deadline) {
+                        0 => deadline = head_deadline(std.sys.Clock.now(), idle_ms),
+                        1 => {},
+                        _ => return .Gone,
+                    }
+                }
+            },
+        }
+    }
+}
+
+priv fn parse_chunk_size(bytes: [u8]) -> Option<u64> {
+    let acc: u64 = 0
+    let any = false
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b == 59 {
+            break
+        }
+        let d: u64 = if b >= 48 && b <= 57 {
+            (b - 48).to_u64()
+        } else if b >= 65 && b <= 70 {
+            (b - 55).to_u64()
+        } else if b >= 97 && b <= 102 {
+            (b - 87).to_u64()
+        } else {
+            return .None
+        }
+        if acc > (std.u64.MAX - d) / 16 {
+            return .None
+        }
+        acc = acc * 16 + d
+        any = true
+        i += 1
+    }
+    if any { .Some(acc) } else { .None }
+}
+
+priv fn path_of_target(target: str) -> str {
+    let at = try { target.find("?")? } catch { NotFound { .. } => return target.clone() }
+    target[0..at].clone()
+}
+
+/// The value of one request header (name matched case-insensitively), with
+/// surrounding whitespace trimmed, or `None` when absent or not text.
+priv fn header_value(bytes: [u8], want: str) -> Option<str> {
+    let pos: u64 = 0
+    let first = true
+    while pos < bytes.len() {
+        let eol: u64 = std.bytes.find(bytes, pos, bytes.len(), b"\r\n")
+        if eol >= bytes.len() {
+            return .None
+        }
+        if !first {
+            if eol == pos {
+                return .None
+            }
+            let colon: u64 = pos
+            let found = false
+            while colon < eol {
+                if bytes[colon] == 58 {
+                    found = true
+                    break
+                }
+                colon += 1
+            }
+            if found && header_name_eq(bytes[pos..colon], want) {
+                let v0: u64 = colon + 1
+                while v0 < eol && (bytes[v0] == 32 || bytes[v0] == 9) {
+                    v0 += 1
+                }
+                let v1: u64 = eol
+                while v1 > v0 && (bytes[v1 - 1] == 32 || bytes[v1 - 1] == 9) {
+                    v1 -= 1
+                }
+                let text: str = try { std.text.from_utf8_slice(bytes[v0..v1])?.clone() } catch { std.Malformed { .. } => return .None }
+                return .Some(text)
+            }
+        }
+        first = false
+        pos = eol + 2
+    }
+    .None
+}
+
+priv fn header_name_eq(name: [u8], want: str) -> bool {
+    if name.len() != want.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b: u8 = name[i]
+        let lowered: u8 = if b >= 65 && b <= 90 { b + 32 } else { b }
+        if lowered != want.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
 }
 
 pub const DOWNLOAD_CHUNK: u64 = 262144
@@ -516,8 +969,11 @@ priv fn response_head(resp: PageResponse) -> str {
 priv fn reason_for(status: u64) -> str {
     match status {
         200 => "OK",
+        400 => "Bad Request",
         404 => "Not Found",
         410 => "Gone",
+        413 => "Content Too Large",
+        500 => "Internal Server Error",
         501 => "Not Implemented",
         _ => "",
     }

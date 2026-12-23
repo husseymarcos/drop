@@ -1,0 +1,283 @@
+namespace drop
+
+/// The multipart slack the TS server allows past `--max-upload`: the
+/// declared body may exceed the cap by this much before reading stops.
+pub const UPLOAD_OVERHEAD_BYTES: u64 = 1048576
+
+/// What an upload needs from the server: how long the new drop lives and
+/// the largest accepted upload, in bytes.
+@derive(Copy)
+pub struct UploadConfig {
+    pub duration: std.time.Duration,
+    pub max_bytes: u64,
+}
+
+/// One upload answer plus, on success, the activity line prefix and the
+/// new drop's path; the server joins them with the advertised base URL.
+pub struct UploadResult {
+    pub response: PageResponse,
+    pub log_message: Option<str>,
+    pub path: Option<str>,
+}
+
+/// Multipart limits for one upload body: the cap plus overhead, with the
+/// parser's usual part and header bounds.
+pub fn upload_limits(max_bytes: u64) -> drop.multipart.Limits {
+    let total: u64 = if max_bytes > std.u64.MAX - UPLOAD_OVERHEAD_BYTES {
+        std.u64.MAX
+    } else {
+        max_bytes + UPLOAD_OVERHEAD_BYTES
+    }
+    drop.multipart.Limits { max_total_bytes: total, max_parts: 1000000, max_header_bytes: 16384 }
+}
+
+pub fn upload_malformed_response() -> PageResponse {
+    text_response(400, "Malformed upload")
+}
+
+pub fn upload_too_large_response(max_bytes: u64) -> PageResponse {
+    text_response(413, "Upload exceeds the ${format_bytes(max_bytes)} limit")
+}
+
+priv fn text_response(status: u64, body: str) -> PageResponse {
+    PageResponse {
+        status: status,
+        content_type: "text/plain; charset=utf-8",
+        body: std.bytes.of_str(body),
+        cache_control: false,
+    }
+}
+
+/// Creates a drop from parsed multipart parts exactly like the TS
+/// UploadHandler: no `file` parts answers 400, files past the cap answer
+/// 413, one file is one drop and anything else is one tar drop.
+pub fn create_upload(
+    ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
+    config: UploadConfig,
+    move parts: Vec<drop.multipart.Part>,
+) -> UploadResult needs { std.sys.Clock, std.sys.Random } {
+    let files: Vec<drop.multipart.Part> = []
+    let directory_name: Option<str> = .None
+    let total: u64 = 0
+    let over = false
+    let dir_seen = false
+    for part in move parts {
+        if part.name == "directoryName" {
+            if !dir_seen {
+                dir_seen = true
+                if part.filename is .None {
+                    directory_name = trimmed_name(part.body.view_of())
+                }
+            }
+        } else if part.name == "file" && part.filename is .Some(_) {
+            if !over {
+                total += part.body.len()
+                if total > config.max_bytes {
+                    over = true
+                }
+            }
+            files.push(part)
+        }
+    }
+    if files.is_empty() {
+        return UploadResult { response: text_response(400, "Missing file"), log_message: .None, path: .None }
+    }
+    if over {
+        return UploadResult { response: upload_too_large_response(config.max_bytes), log_message: .None, path: .None }
+    }
+    let content = match build_content(move files, directory_name) {
+        .Ok(c) => c,
+        .Err(()) => return UploadResult { response: upload_malformed_response(), log_message: .None, path: .None },
+    }
+    let created = ledger.with_mutex { mut l => store_drop(mut l, move content, config.duration) }
+    match created {
+        .Ok(info) => {
+            let path: str = info.address.path()
+            let size_label: str = format_bytes(info.file_size)
+            let body: str = upload_json(info)
+            let full_path: str = path.clone()
+            UploadResult {
+                response: PageResponse {
+                    status: 200,
+                    content_type: "application/json; charset=utf-8",
+                    body: std.bytes.of_str(body),
+                    cache_control: false,
+                },
+                log_message: .Some("Received ${info.file_name} ($size_label)"),
+                path: .Some(full_path),
+            }
+        },
+        .Err(()) => UploadResult { response: text_response(500, "Upload failed"), log_message: .None, path: .None },
+    }
+}
+
+priv fn store_drop(
+    mut l: DropLedger,
+    move content: DropContent,
+    duration: std.time.Duration,
+) -> Result<CreatedDrop, ()> needs { std.sys.Clock, std.sys.Random } {
+    try {
+        .Ok(DropLedger.create_info(mut l, move content, duration, .None)?)
+    } catch {
+        CreateError.SlugExhausted => .Err(()),
+        std.os.Errno { .. } => .Err(()),
+    }
+}
+
+priv fn trimmed_name(body: [u8]) -> Option<str> {
+    let text: str = try { std.text.from_utf8_slice(body)?.clone() } catch { std.Malformed { .. } => return .None }
+    let trimmed: str = trim_ascii(text)
+    if trimmed.is_empty() {
+        .None
+    } else {
+        .Some(trimmed)
+    }
+}
+
+priv fn trim_ascii(text: str) -> str {
+    let start: u64 = 0
+    while start < text.len() && is_ascii_ws(text.byte(start)) {
+        start += 1
+    }
+    let end: u64 = text.len()
+    while end > start && is_ascii_ws(text.byte(end - 1)) {
+        end -= 1
+    }
+    text[start..end].clone()
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 11 || b == 12 || b == 13
+}
+
+priv fn build_content(
+    move files: Vec<drop.multipart.Part>,
+    directory_name: Option<str>,
+) -> Result<DropContent, ()> needs { std.sys.Clock } {
+    let single = files.len() == 1 && directory_name is .None
+    if single {
+        for part in move files {
+            return .Ok(single_content(move part))
+        }
+        return .Err(())
+    } else {
+        let name: str = match directory_name {
+            .Some(n) => n,
+            .None => {
+                let first_filename: str = match files.get_view(0) {
+                    .Some(p) => p.filename.clone() ?? "",
+                    .None => "",
+                }
+                let segment: str = first_segment(first_filename)
+                if segment.is_empty() { "directory" } else { segment }
+            },
+        }
+        let entries: Vec<TarEntry> = []
+        for part in move files {
+            let filename: str = part.filename.clone() ?? ""
+            entries.push(TarEntry.memory(filename, part.body))
+        }
+        let built = try { build_tar_content(move entries, name)? } catch {
+            tar.Error.Truncated { .. } => return .Err(()),
+            tar.Error.Checksum { .. } => return .Err(()),
+            tar.Error.BadNumber { .. } => return .Err(()),
+            tar.Error.NumberOverflow { .. } => return .Err(()),
+            tar.Error.BadMagic { .. } => return .Err(()),
+            tar.Error.UnsupportedType { .. } => return .Err(()),
+            tar.Error.EntryOverrun { .. } => return .Err(()),
+            tar.Error.EntryUnderrun { .. } => return .Err(()),
+            tar.Error.TooLarge { .. } => return .Err(()),
+            tar.Error.PaxMalformed { .. } => return .Err(()),
+            tar.Error.PathRejected { .. } => return .Err(()),
+            tar.Error.LinkRejected { .. } => return .Err(()),
+            tar.Error.WrongState { .. } => return .Err(()),
+        }
+        .Ok(built)
+    }
+}
+
+priv fn first_segment(filename: str) -> str {
+    let at = try { filename.find("/")? } catch { NotFound { .. } => return filename.clone() }
+    filename[0..at].clone()
+}
+
+priv fn single_content(move part: drop.multipart.Part) -> DropContent {
+    let filename: str = part.filename.clone() ?? ""
+    let name: str = if filename.is_empty() { "upload" } else { filename }
+    let mime: str = match part.content_type.clone() {
+        "" => "application/octet-stream",
+        ct => mime_without_params(ct),
+    }
+    DropContent {
+        file_name: name,
+        mime_type: mime,
+        size: part.body.len(),
+        source: .BytesNear { bytes: part.body },
+    }
+}
+
+priv fn mime_without_params(content_type: str) -> str {
+    let at = try { content_type.find(";")? } catch { NotFound { .. } => return content_type.clone() }
+    content_type[0..at].clone()
+}
+
+priv fn upload_json(info: CreatedDrop) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"path\":")
+    out.push_str(json_string(info.address.path()))
+    out.push_str(",\"fileName\":")
+    out.push_str(json_string(info.file_name))
+    out.push_str(",\"expiresAt\":")
+    out.push_str(json_string(format_iso8601(info.expires_at)))
+    out.push_str(",\"fileSize\":")
+    out.push_u64(info.file_size)
+    out.push_str(",\"mimeType\":")
+    out.push_str(json_string(info.mime_type))
+    out.push_str("}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+/// The JSON string form of `value` with quotes, exactly as
+/// `JSON.stringify` emits it: the short escapes for quote, backslash and
+/// the named controls, `\u00xx` for other controls, everything else raw.
+priv fn json_string(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(34)
+    for c in value.chars() {
+        if c == 34 {
+            out.push_str("\\\"")
+        } else if c == 92 {
+            out.push_str("\\\\")
+        } else if c == 8 {
+            out.push_str("\\b")
+        } else if c == 9 {
+            out.push_str("\\t")
+        } else if c == 10 {
+            out.push_str("\\n")
+        } else if c == 12 {
+            out.push_str("\\f")
+        } else if c == 13 {
+            out.push_str("\\r")
+        } else if c < 32 {
+            out.push_str("\\u00")
+            push_hex_byte(mut out, c.to_u8())
+        } else {
+            out.push_str(std.text.from_scalar(c))
+        }
+    }
+    out.push_byte(34)
+    try { out.to_str()? } catch { std.Malformed { .. } => "\"\"" }
+}
+
+priv fn push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    push_hex_nibble(mut out, b / 16)
+    push_hex_nibble(mut out, b % 16)
+}
+
+priv fn push_hex_nibble(mut out: std.bytes.Bytes, nibble: u8) {
+    if nibble < 10 {
+        out.push_byte(48 + nibble)
+    } else {
+        out.push_byte(87 + nibble)
+    }
+}
