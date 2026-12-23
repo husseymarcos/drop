@@ -385,7 +385,8 @@ priv fn stream_download(
         .BytesNear { bytes } => {
             log_activity(activity, log_message)
             if resp_send_text(conn, download_head(file_name, mime_type, size)) {
-                let _sent = resp_send_bytes(conn, bytes.view_of())
+                let take: u64 = if size < bytes.len() { size } else { bytes.len() }
+                let _sent = resp_send_bytes(conn, bytes.view_of()[0..take])
             }
         },
         .FolderNear { entries, modified_at } => stream_folder(conn, move entries, modified_at, mime_type, size, file_name, log_message, activity, stop),
@@ -447,12 +448,21 @@ priv fn stream_file(
     activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
     stop: StopSignal,
 ) needs { std.sys.Net, std.sys.Fs } {
-    let file = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch { std.sys.IoError { .. } => return }
+    let file = try { std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)? } catch { std.sys.IoError { .. } => return }
+    let regular = try { std.sys.Fs.stat_fd(file)?.kind == .File } catch { std.sys.IoError { .. } => false }
+    if !regular {
+        std.sys.Fs.close_quiet(move file)
+        return
+    }
     log_activity(activity, log_message)
     if resp_send_text(conn, download_head(file_name, mime_type, size)) {
         let offset: u64 = 0
         while offset < size {
             if stop_is_set(stop) {
+                break
+            }
+            let alive = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+            if !alive {
                 break
             }
             let remaining = size - offset

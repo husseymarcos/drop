@@ -12,7 +12,7 @@ priv fn dispatch_config(accepts_uploads: bool) -> DispatchConfig {
     DispatchConfig { accepts_uploads: accepts_uploads, root_expires_at: root_expiry() }
 }
 
-priv fn dispatch_page_of(move outcome: DispatchOutcome) -> PageResponse {
+priv fn dispatch_page_of(move outcome: ShowOutcome) -> PageResponse {
     match outcome {
         .Page(page) => page,
         .Download(_) => PageResponse { status: 0, content_type: "", body: [], cache_control: false },
