@@ -1,0 +1,324 @@
+namespace drop.cli
+
+pub service Keyboard.TestControl {
+    fn feed(chunk: [u8])
+    fn set_tty(on: bool)
+    fn set_fail_enter(on: bool)
+    fn set_fail_read(on: bool)
+    fn set_fail_exit(on: bool)
+    fn raw_on() -> bool
+    fn reads_while_raw() -> u64
+    fn enters() -> u64
+    fn exits() -> u64
+}
+
+priv struct KeyboardTestState {
+    tty: bool,
+    chunks: Vec<Vec<u8>>,
+    raw: bool,
+    enters: u64,
+    exits: u64,
+    fail_enter: bool,
+    fail_read: bool,
+    fail_exit: bool,
+    reads_while_raw: u64,
+}
+
+priv fn keyboard_test_empty() -> KeyboardTestState {
+    KeyboardTestState {
+        tty: true,
+        chunks: [],
+        raw: false,
+        enters: 0,
+        exits: 0,
+        fail_enter: false,
+        fail_read: false,
+        fail_exit: false,
+        reads_while_raw: 0,
+    }
+}
+
+@inline
+priv fn keyboard_test_tty(state: std.sync.Shared<std.sync.Mutex<KeyboardTestState>>) -> bool {
+    std.sync.Shared.with_mutex<KeyboardTestState, bool>(state, |mut s: KeyboardTestState| -> bool { s.tty })
+}
+
+@inline
+priv fn keyboard_test_set_flag(
+    state: std.sync.Shared<std.sync.Mutex<KeyboardTestState>>,
+    which: u64,
+    on: bool,
+) {
+    std.sync.Shared.with_mutex<KeyboardTestState, ()>(state, |mut s: KeyboardTestState| {
+        if which == 0 {
+            s.fail_enter = on
+        } else if which == 1 {
+            s.fail_read = on
+        } else {
+            s.fail_exit = on
+        }
+    })
+}
+
+@inline
+priv fn keyboard_test_flag(
+    state: std.sync.Shared<std.sync.Mutex<KeyboardTestState>>,
+    which: u64,
+) -> bool {
+    std.sync.Shared.with_mutex<KeyboardTestState, bool>(state, |mut s: KeyboardTestState| -> bool {
+        if which == 0 {
+            s.fail_enter
+        } else if which == 1 {
+            s.fail_read
+        } else {
+            s.fail_exit
+        }
+    })
+}
+
+@inline
+priv fn keyboard_test_enter(state: std.sync.Shared<std.sync.Mutex<KeyboardTestState>>) -> () fails { std.sys.IoError } {
+    if keyboard_test_flag(state, 0) {
+        fail std.sys.IoError { kind: .Other { code: 0 }, path: "keyboard-test" }
+    }
+    std.sync.Shared.with_mutex<KeyboardTestState, ()>(state, |mut s: KeyboardTestState| {
+        s.raw = true
+        s.enters += 1
+    })
+}
+
+@inline
+priv fn keyboard_test_exit(state: std.sync.Shared<std.sync.Mutex<KeyboardTestState>>) -> () fails { std.sys.IoError } {
+    std.sync.Shared.with_mutex<KeyboardTestState, ()>(state, |mut s: KeyboardTestState| {
+        s.raw = false
+        s.exits += 1
+    })
+    if keyboard_test_flag(state, 2) {
+        fail std.sys.IoError { kind: .Other { code: 0 }, path: "keyboard-test" }
+    }
+}
+
+@inline
+priv fn keyboard_test_pop(state: std.sync.Shared<std.sync.Mutex<KeyboardTestState>>) -> Option<Vec<u8>> {
+    std.sync.Shared.with_mutex<KeyboardTestState, Option<Vec<u8>>>(state, |mut s: KeyboardTestState| -> Option<Vec<u8>> {
+        if s.chunks.len() > 0 {
+            .Some(std.Vec.remove(mut s.chunks, 0) ?? [])
+        } else {
+            .None
+        }
+    })
+}
+
+@inline
+priv fn keyboard_test_read(state: std.sync.Shared<std.sync.Mutex<KeyboardTestState>>) -> Option<Vec<u8>> fails { std.sys.IoError } {
+    std.sync.Shared.with_mutex<KeyboardTestState, ()>(state, |mut s: KeyboardTestState| {
+        if s.raw {
+            s.reads_while_raw += 1
+        }
+    })
+    if keyboard_test_flag(state, 1) {
+        fail std.sys.IoError { kind: .Other { code: 0 }, path: "keyboard-test" }
+    }
+    keyboard_test_pop(state)
+}
+
+@inline
+priv fn keyboard_test_feed(state: std.sync.Shared<std.sync.Mutex<KeyboardTestState>>, chunk: [u8]) {
+    std.sync.Shared.with_mutex<KeyboardTestState, ()>(state, |mut s: KeyboardTestState| {
+        s.chunks.push(chunk.to_vec())
+    })
+}
+
+@inline
+priv fn keyboard_test_set_tty(state: std.sync.Shared<std.sync.Mutex<KeyboardTestState>>, on: bool) {
+    std.sync.Shared.with_mutex<KeyboardTestState, ()>(state, |mut s: KeyboardTestState| {
+        s.tty = on
+    })
+}
+
+@inline
+priv fn keyboard_test_count(state: std.sync.Shared<std.sync.Mutex<KeyboardTestState>>, enter: bool) -> u64 {
+    std.sync.Shared.with_mutex<KeyboardTestState, u64>(state, |mut s: KeyboardTestState| -> u64 {
+        if enter {
+            s.enters
+        } else {
+            s.exits
+        }
+    })
+}
+
+@inline
+priv fn keyboard_test_raw(state: std.sync.Shared<std.sync.Mutex<KeyboardTestState>>) -> bool {
+    std.sync.Shared.with_mutex<KeyboardTestState, bool>(state, |mut s: KeyboardTestState| -> bool { s.raw })
+}
+
+pub layer Keyboard.Test: Keyboard, Keyboard.TestControl {
+    let state: std.sync.Shared<std.sync.Mutex<KeyboardTestState>> =
+        std.sync.Shared.new_mutex<KeyboardTestState>(keyboard_test_empty())
+    fn is_tty() -> bool {
+        keyboard_test_tty(state)
+    }
+    fn enter_raw() -> () fails { std.sys.IoError } {
+        keyboard_test_enter(state)?
+    }
+    fn exit_raw() -> () fails { std.sys.IoError } {
+        keyboard_test_exit(state)?
+    }
+    fn read_chunk() -> Option<Vec<u8>> fails { std.sys.IoError } {
+        keyboard_test_read(state)?
+    }
+    fn feed(chunk: [u8]) {
+        keyboard_test_feed(state, chunk)
+    }
+    fn set_tty(on: bool) {
+        keyboard_test_set_tty(state, on)
+    }
+    fn set_fail_enter(on: bool) {
+        keyboard_test_set_flag(state, 0, on)
+    }
+    fn set_fail_read(on: bool) {
+        keyboard_test_set_flag(state, 1, on)
+    }
+    fn set_fail_exit(on: bool) {
+        keyboard_test_set_flag(state, 2, on)
+    }
+    fn raw_on() -> bool {
+        keyboard_test_raw(state)
+    }
+    fn reads_while_raw() -> u64 {
+        std.sync.Shared.with_mutex<KeyboardTestState, u64>(state, |mut s: KeyboardTestState| -> u64 {
+            s.reads_while_raw
+        })
+    }
+    fn enters() -> u64 {
+        keyboard_test_count(state, true)
+    }
+    fn exits() -> u64 {
+        keyboard_test_count(state, false)
+    }
+}
+
+test "stop expires when duration elapses" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, std.sys.Signals.Test, Keyboard.Test } {
+        Keyboard.TestControl.set_tty(false)
+        let reason = wait_for_stop(std.time.millis(10))?
+        assert reason == StopReason.Expired
+        assert Keyboard.TestControl.enters() == 0
+        assert std.sys.Signals.Test.open_count() == 0
+    }
+}
+
+test "stop quits on q and restores terminal" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, std.sys.Signals.Test, Keyboard.Test } {
+        Keyboard.TestControl.feed([113u8])
+        let reason = wait_for_stop(std.time.seconds(60))?
+        assert reason == StopReason.Quit
+        assert Keyboard.TestControl.enters() == 1
+        assert Keyboard.TestControl.exits() == 1
+        assert !Keyboard.TestControl.raw_on()
+        assert Keyboard.TestControl.reads_while_raw() > 0
+        assert std.sys.Signals.Test.open_count() == 0
+    }
+}
+
+test "stop quits on uppercase Q" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, std.sys.Signals.Test, Keyboard.Test } {
+        Keyboard.TestControl.feed([81u8])
+        assert wait_for_stop(std.time.seconds(60))? == StopReason.Quit
+    }
+}
+
+test "stop ignores other keys until q" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, std.sys.Signals.Test, Keyboard.Test } {
+        Keyboard.TestControl.feed([120u8, 13u8])
+        Keyboard.TestControl.feed([113u8])
+        assert wait_for_stop(std.time.seconds(60))? == StopReason.Quit
+        assert Keyboard.TestControl.exits() == 1
+    }
+}
+
+test "stop treats ctrl-c byte as interrupted" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, std.sys.Signals.Test, Keyboard.Test } {
+        Keyboard.TestControl.feed([3u8])
+        let reason = wait_for_stop(std.time.seconds(60))?
+        assert reason == StopReason.Interrupted
+        assert Keyboard.TestControl.exits() == 1
+    }
+}
+
+test "stop resolves on sigterm and closes watcher" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, std.sys.Signals.Test, Keyboard.Test } {
+        Keyboard.TestControl.set_tty(false)
+        let reason = scope {
+            let task = fork {
+                std.sys.Signals.Test.inject(std.sys.Signal.Term)
+                0u64
+            }
+            defer std.tasks.Task.join_ok(move task)
+            wait_for_stop(std.time.seconds(60))?
+        }
+        assert reason == StopReason.Interrupted
+        assert std.sys.Signals.Test.open_count() == 0
+        assert !std.sys.Signals.Test.is_watching(std.sys.Signal.Term)
+    }
+}
+
+test "stop resolves on sigint" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, std.sys.Signals.Test, Keyboard.Test } {
+        Keyboard.TestControl.set_tty(false)
+        let reason = scope {
+            let task = fork {
+                std.sys.Signals.Test.inject(std.sys.Signal.Int)
+                0u64
+            }
+            defer std.tasks.Task.join_ok(move task)
+            wait_for_stop(std.time.seconds(60))?
+        }
+        assert reason == StopReason.Interrupted
+        assert std.sys.Signals.Test.open_count() == 0
+    }
+}
+
+test "stop without tty ignores input and expires" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, std.sys.Signals.Test, Keyboard.Test } {
+        Keyboard.TestControl.set_tty(false)
+        Keyboard.TestControl.feed([113u8])
+        assert wait_for_stop(std.time.millis(10))? == StopReason.Expired
+        assert Keyboard.TestControl.enters() == 0
+        assert Keyboard.TestControl.exits() == 0
+    }
+}
+
+test "stop restores terminal when reading input fails" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, std.sys.Signals.Test, Keyboard.Test } {
+        Keyboard.TestControl.set_fail_read(true)
+        let failed = try {
+            let _ = wait_for_stop(std.time.seconds(60))?
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+        }
+        assert failed
+        assert Keyboard.TestControl.enters() == 1
+        assert Keyboard.TestControl.exits() == 1
+        assert !Keyboard.TestControl.raw_on()
+        assert Keyboard.TestControl.reads_while_raw() > 0
+        assert std.sys.Signals.Test.open_count() == 0
+    }
+}
+
+test "stop reports enter failure without restoring" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, std.sys.Signals.Test, Keyboard.Test } {
+        Keyboard.TestControl.set_fail_enter(true)
+        let failed = try {
+            let _ = wait_for_stop(std.time.seconds(60))?
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+        }
+        assert failed
+        assert Keyboard.TestControl.enters() == 0
+        assert Keyboard.TestControl.exits() == 0
+        assert std.sys.Signals.Test.open_count() == 0
+    }
+}
