@@ -169,8 +169,8 @@ After cutover (workflow file on the default branch), a no-publish dry run
 is also available:
 
 ```sh
+# publish defaults to false (dry run)
 run_id=$(gh api -X POST "repos/husseymarcos/drop/actions/workflows/blood-release.yml/dispatches" \
-  -f ref=main -F publish=false -F return_run_details=true --jq .workflow_run.id)
-test -n "$run_id"
-gh run watch "$run_id" --exit-status   # then check the uploaded blood-release-assets artifact
+  -f ref=main -F return_run_details=true --jq '.workflow_run_id // empty')
+test -n "$run_id" && gh run watch "$run_id" --exit-status   # then check the uploaded blood-release-assets artifact
 ```

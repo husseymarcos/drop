@@ -289,12 +289,21 @@ jobs:
             exit 1
           fi
           lookup_err=$(mktemp)
+          parse_ref() { printf '%s' "$1" | python3 -c 'import json,sys; o=json.load(sys.stdin)["object"]; print(o["type"], o["sha"])'; }
           if ref_json=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" 2>"$lookup_err"); then
-            ref_info=$(printf '%s' "$ref_json" | python3 -c 'import json,sys; o=json.load(sys.stdin)["object"]; print(o["type"], o["sha"])')
+            ref_info=$(parse_ref "$ref_json")
             ref_type=${ref_info%% *}
             existing=${ref_info#* }
-            if [ "$ref_type" = "tag" ]; then
-              existing=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$existing" --jq .object.sha)
+            hops=0
+            while [ "$ref_type" = "tag" ] && [ "$hops" -lt 5 ]; do
+              hops=$((hops + 1))
+              ref_info=$(parse_ref "$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$existing")")
+              ref_type=${ref_info%% *}
+              existing=${ref_info#* }
+            done
+            if [ "$ref_type" != "commit" ]; then
+              echo "tag $TAG does not resolve to a commit (still $ref_type after $hops dereferences)" >&2
+              exit 1
             fi
           elif grep -q "HTTP 404" "$lookup_err"; then
             existing=""
