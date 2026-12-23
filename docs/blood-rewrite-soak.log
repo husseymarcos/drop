@@ -1,0 +1,61 @@
+soak start binary=./blood/drop file=/home/dev/drop34-scratch/main2/big.bin bytes=1073741824 url=http://127.0.0.1:18571/quick-weasel-e3ms3n2c
+sample t_s rss_kb hwm_kb fds
+sample 0 9528 9528 7
+sample 6 10024 10024 7
+sample 11 10400 10400 7
+sample 18 10636 10636 7
+sample 23 10820 10820 7
+sample 28 10988 10988 7
+sample 33 11044 11044 7
+sample 39 11088 11088 7
+sample 45 11188 11188 7
+sample 50 11208 11208 7
+sample 57 11212 11212 7
+sample 62 11212 11212 7
+sample 67 11232 11232 7
+sample 72 11232 11232 7
+sample 78 11232 11232 7
+sample 83 11232 11232 7
+sample 89 11232 11232 7
+sample 95 11232 11232 7
+sample 100 11232 11232 7
+sample 106 11232 11232 7
+sample 111 11236 11236 7
+sample 116 11236 11236 7
+sample 122 11236 11236 7
+sample 127 11236 11236 7
+sample 133 11236 11236 7
+sample 139 11236 11236 7
+sample 144 11236 11236 7
+sample 149 11236 11236 7
+sample 155 11236 11236 7
+sample 160 11236 11236 7
+sample 165 11240 11240 7
+sample 170 11240 11240 7
+sample 176 11240 11240 7
+sample 181 11240 11240 7
+sample 186 11240 11240 7
+sample 191 11240 11240 7
+sample 197 11240 11240 7
+sample 202 11244 11244 7
+sample 208 11244 11244 7
+sample 214 11244 11244 7
+sample 220 11248 11248 7
+sample 226 11248 11248 7
+sample 231 11248 11248 7
+sample 236 11248 11248 7
+sample 242 11248 11248 7
+sample 248 11248 11248 7
+sample 254 11248 11248 7
+sample 260 11248 11248 7
+sample 266 11248 11248 7
+sample 271 11252 11252 7
+sample 277 11252 11252 7
+sample 283 11252 11252 7
+sample 288 11252 11252 7
+sample 294 11252 11252 7
+sample 300 11252 11252 7
+final_page_http=200 final_curl_rc=0 counts={'complete': 231, 'cancelled': 231, 'parallel_rounds': 231, 'errors': 0}
+first_sample=(0, 9528, 9528, 7) last_sample=(300, 11252, 11252, 7)
+rss_delta_kb=1724 hwm_max_kb=11252 fd_delta=0 fd_max=7
+server_exit=0
