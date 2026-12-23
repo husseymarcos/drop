@@ -7,10 +7,6 @@ pub enum DropAddress {
     Slug { value: str },
 }
 
-pub fn root_address() -> DropAddress {
-    .Root
-}
-
 pub fn slug_address(value: str) -> DropAddress {
     .Slug { value: value.clone() }
 }
@@ -22,11 +18,12 @@ pub fn DropAddress.path(a: DropAddress) -> str {
     }
 }
 
-/// Where one tar entry's bytes come from: a file on disk opened fresh
-/// for every download, or bytes already in memory (receive mode uploads).
+/// Where one tar entry's bytes come from: a file on disk opened fresh for
+/// every download, or an uploaded file, by its index in the drop's stored
+/// files.
 pub enum TarEntrySource {
     DiskNear { path: str },
-    MemoryNear { bytes: Vec<u8> },
+    StoredNear { index: u64 },
 }
 
 /// One file inside a folder download: its path in the archive, the size
@@ -41,36 +38,49 @@ pub fn TarEntry.disk(archive_path: str, disk_path: str, size: u64) -> TarEntry {
     TarEntry { path: archive_path.clone(), size: size, source: .DiskNear { path: disk_path.clone() } }
 }
 
-pub fn TarEntry.memory(archive_path: str, move bytes: Vec<u8>) -> TarEntry {
-    TarEntry { path: archive_path.clone(), size: bytes.len(), source: .MemoryNear { bytes: bytes } }
+pub fn TarEntry.stored(archive_path: str, index: u64, size: u64) -> TarEntry {
+    TarEntry { path: archive_path.clone(), size: size, source: .StoredNear { index: index } }
 }
 
 /// Where a download's bytes come from: a file on disk opened fresh for
-/// every download, bytes already in memory (uploads), or a folder streamed
-/// as a tar whose exact size was computed at load time.
+/// every download, one uploaded file the ledger stores, or a folder
+/// streamed as a tar whose exact size was computed at load time. It never
+/// holds file bytes, so cloning it is cheap.
 pub enum DownloadSource {
     FileNear { path: str },
-    BytesNear { bytes: Vec<u8> },
+    StoredNear,
     FolderNear { entries: Vec<TarEntry>, modified_at: i64 },
 }
 
 /// What a drop serves: file name, MIME type, size, and where its bytes
-/// come from. Shared files keep only their path here; nothing is read
-/// from disk until a download asks for it (ADR 0002).
+/// come from. `stored` holds uploaded files, which have nowhere else to
+/// live; it is empty for shared files, which stay on disk until a download
+/// asks for them (ADR 0002).
 pub struct DropContent {
     pub file_name: str,
     pub mime_type: str,
     pub size: u64,
     pub source: DownloadSource,
+    pub stored: Vec<Vec<u8>>,
 }
 
-/// A single shared resource, reachable until `expires_at`.
+pub fn DropContent.uploaded(file_name: str, mime_type: str, move bytes: Vec<u8>) -> DropContent {
+    DropContent {
+        file_name: file_name.clone(),
+        mime_type: mime_type.clone(),
+        size: bytes.len(),
+        source: .StoredNear,
+        stored: [bytes],
+    }
+}
+
+/// A single shared resource, reachable until `expires_at`. Its bytes stay
+/// in the ledger or on disk.
 pub struct Drop {
     pub address: DropAddress,
     pub file_name: str,
     pub file_size: u64,
     pub mime_type: str,
-    pub content: DropContent,
     pub expires_at: std.time.Timestamp,
 }
 

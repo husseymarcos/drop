@@ -2,9 +2,9 @@ namespace drop
 
 pub const VERSION: str = "1.2.0"
 
-pub enum StopEvent {
-    Reason(drop.cli.StopReason)
-    Failed(str)
+/// Why Drop could not start, or stopped early: the message to print.
+priv struct RunError {
+    message: str,
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
@@ -24,258 +24,100 @@ priv fn run_cli() -> u8 needs { std.sys.Host, std.sys.FsSys, std.tasks.Tasks, dr
         },
         drop.args_parser.Parsed.Error(message) => report_error(message),
         drop.args_parser.Parsed.Config(config) => {
-            if config.mode == drop.args_parser.Mode.Receive {
-                receive(config)
-            } else {
-                share(config)
-            }
+            try { run_drop(config)? } catch { RunError { message } => report_error(message) }
         },
     }
     code
 }
 
-priv fn share(config: drop.args_parser.Config) -> u8 needs { std.sys.Host, std.sys.FsSys, std.tasks.Tasks, drop.cli.Keyboard, ifaddrs.Host, drop.mdns.Reuse } {
-    let raw_path: str = config.file_path.clone() ?? ""
-    let resolved_result: Result<str, str> = try { Result.Ok(resolve_path(raw_path)?) } catch { e => Result.Err(io_message(e)) }
-    let resolved: str = match resolved_result {
-        .Ok(p) => p,
-        .Err(m) => return report_error(m),
-    }
-    let content: DropContent = match load_content(resolved) {
-        .Ok(c) => c,
-        .Err(m) => return report_error(m),
-    }
-    let interfaces = match list_interfaces() {
-        .Ok(xs) => xs,
-        .Err(m) => return report_error(m),
-    }
-    let advertised_host: str = match pick_advertised(interfaces, config.host) {
-        .Ok(h) => h,
-        .Err(m) => return report_error(m),
-    }
-    let ledger_plain = match new_ledger() {
-        .Ok(l) => l,
-        .Err(m) => return report_error(m),
-    }
-    let bound = match bind_for(config.port) {
-        .Ok(b) => b,
-        .Err(m) => return report_error(m),
-    }
-    let published_pair = publish_for(config.alias, advertised_host, bound.port)
-    let mdns_publisher = published_pair.0
-    let alias_published: bool = published_pair.1
+/// One run of Drop, from its arguments to the goodbye line. Sharing and
+/// receiving differ only in what they load, the path they link to and the
+/// card title.
+priv fn run_drop(config: drop.args_parser.Config) -> u8 needs { std.sys.Host, std.sys.FsSys, std.tasks.Tasks, drop.cli.Keyboard, ifaddrs.Host, drop.mdns.Reuse } fails { RunError } {
+    let receiving: bool = config.mode == drop.args_parser.Mode.Receive
+    let content: Option<DropContent> = if receiving { .None } else { .Some(load_content(config.file_path.clone() ?? "")?) }
+    let host: str = pick_advertised(list_interfaces()?, config.host)?
+    let ledger_plain = new_ledger()?
+    let server = bind_for(config.port)?
+    defer server.close()
+    let port: u16 = server.port
+    let publisher = publish_for(config.alias, host, port)
+    defer close_maybe_publisher(move publisher)
     let span_ns: u64 = duration_ns(config.duration_ms)
     let duration: std.time.Duration = std.time.nanos(span_ns)
-    let shared = match create_drop(mut ledger_plain, content, duration, drop_address_for(config.alias)) {
-        .Ok(d) => d,
-        .Err(m) => {
-            close_bound(move bound)
-            close_maybe_publisher(move mdns_publisher)
-            return report_error(m)
+    let root_expires_at: std.time.Timestamp = wall_expiry(span_ns)
+    let (path, title): (str, str) = match content {
+        .Some(c) => {
+            let shared: Drop = create_drop(mut ledger_plain, c, duration, drop_address_for(config.alias))?
+            (shared.address.path(), "${shared.file_name} · ${shared.size_label()}")
         },
+        .None => ("/", "Receiving files (up to ${format_bytes(config.max_upload_bytes)} per upload)"),
     }
-    let ledger: std.sync.Shared<std.sync.Mutex<DropLedger>> = std.sync.Shared.new_mutex<DropLedger>(move ledger_plain)
-    let activity: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
-    let base_url: str = server_url(advertised_host, bound.port)
-    let urls: drop.cli.ShareUrls = drop.cli.build_share_urls(config.alias, base_url, shared.address.path(), alias_published)
-    let watcher = match open_stop_watcher() {
-        .Ok(w) => w,
-        .Err(m) => {
-            close_bound(move bound)
-            close_maybe_publisher(move mdns_publisher)
-            std.sync.Shared.release_mutex(move ledger)
-            std.sync.Shared.release_mutex(move activity)
-            return report_error(m)
-        },
-    }
-    let qr_text: str = match qr_for(urls.lan_url) {
-        .Ok(q) => q,
-        .Err(m) => {
-            close_watcher_quiet(move watcher)
-            close_bound(move bound)
-            close_maybe_publisher(move mdns_publisher)
-            std.sync.Shared.release_mutex(move ledger)
-            std.sync.Shared.release_mutex(move activity)
-            return report_error(m)
-        },
-    }
-    let title: str = "${shared.file_name} · ${shared.size_label()}"
-    let card: str = drop.cli.render_share_card(title, urls, qr_text)
+    let published_alias: Option<str> = if publisher is .Some(_) { config.alias.clone() } else { .None }
+    let urls: drop.cli.ShareUrls = drop.cli.build_share_urls(host, port, path, published_alias)
+    let watcher = open_stop_watcher()?
+    defer close_watcher_quiet(move watcher)
+    let card: str = drop.cli.render_share_card(title, urls, qr_for(urls.lan_url)?)
     if !write_stdout("$card\n") {
-        close_watcher_quiet(move watcher)
-        close_bound(move bound)
-        close_maybe_publisher(move mdns_publisher)
-        std.sync.Shared.release_mutex(move ledger)
-        std.sync.Shared.release_mutex(move activity)
-        return report_error("Failed to write the share link")
+        fail RunError { message: "Failed to write the share link" }
     }
-    let server_cfg: DropServerConfig = server_config(false, wall_expiry(span_ns), config.max_upload_bytes, span_ns, move base_url)
-    run_share(bound, ledger, activity, duration, span_ns, server_cfg, move watcher, move mdns_publisher)
+    let server_cfg: DropServerConfig = server_config(receiving, root_expires_at, config.max_upload_bytes, span_ns, drop.cli.link_url(host, port, ""))
+    let reason: drop.cli.StopReason = serve_until_stopped(server, publisher, watcher, move ledger_plain, server_cfg, duration, monotonic_deadline(span_ns))?
+    if write_stdout("  ${goodbye_for(reason)}\n") { 0 } else { 1 }
 }
 
-priv fn receive(config: drop.args_parser.Config) -> u8 needs { std.sys.Host, std.sys.FsSys, std.tasks.Tasks, drop.cli.Keyboard, ifaddrs.Host, drop.mdns.Reuse } {
-    let interfaces = match list_interfaces() {
-        .Ok(xs) => xs,
-        .Err(m) => return report_error(m),
-    }
-    let advertised_host: str = match pick_advertised(interfaces, config.host) {
-        .Ok(h) => h,
-        .Err(m) => return report_error(m),
-    }
-    let ledger_plain = match new_ledger() {
-        .Ok(l) => l,
-        .Err(m) => return report_error(m),
-    }
-    let bound = match bind_for(config.port) {
-        .Ok(b) => b,
-        .Err(m) => return report_error(m),
-    }
-    let published_pair = publish_for(config.alias, advertised_host, bound.port)
-    let mdns_publisher = published_pair.0
-    let alias_published: bool = published_pair.1
-    let span_ns: u64 = duration_ns(config.duration_ms)
-    let duration: std.time.Duration = std.time.nanos(span_ns)
-    let ledger: std.sync.Shared<std.sync.Mutex<DropLedger>> = std.sync.Shared.new_mutex<DropLedger>(move ledger_plain)
-    let activity: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
-    let base_url: str = server_url(advertised_host, bound.port)
-    let urls: drop.cli.ShareUrls = drop.cli.build_share_urls(config.alias, base_url, "/", alias_published)
-    let watcher = match open_stop_watcher() {
-        .Ok(w) => w,
-        .Err(m) => {
-            close_bound(move bound)
-            close_maybe_publisher(move mdns_publisher)
-            std.sync.Shared.release_mutex(move ledger)
-            std.sync.Shared.release_mutex(move activity)
-            return report_error(m)
-        },
-    }
-    let qr_text: str = match qr_for(urls.lan_url) {
-        .Ok(q) => q,
-        .Err(m) => {
-            close_watcher_quiet(move watcher)
-            close_bound(move bound)
-            close_maybe_publisher(move mdns_publisher)
-            std.sync.Shared.release_mutex(move ledger)
-            std.sync.Shared.release_mutex(move activity)
-            return report_error(m)
-        },
-    }
-    let title: str = "Receiving files (up to ${format_bytes(config.max_upload_bytes)} per upload)"
-    let card: str = drop.cli.render_share_card(title, urls, qr_text)
-    if !write_stdout("$card\n") {
-        close_watcher_quiet(move watcher)
-        close_bound(move bound)
-        close_maybe_publisher(move mdns_publisher)
-        std.sync.Shared.release_mutex(move ledger)
-        std.sync.Shared.release_mutex(move activity)
-        return report_error("Failed to write the share link")
-    }
-    let server_cfg: DropServerConfig = server_config(true, wall_expiry(span_ns), config.max_upload_bytes, span_ns, move base_url)
-    run_share(bound, ledger, activity, duration, span_ns, server_cfg, move watcher, move mdns_publisher)
-}
-
-priv fn run_share(
-    move bound: BoundServer,
-    move ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
-    move activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
-    duration: std.time.Duration,
-    span_ns: u64,
+/// Serves until the drop expires or the user stops it. The server stops
+/// first, so its last messages still reach the live status.
+priv fn serve_until_stopped(
+    server: DropServer,
+    publisher: Option<drop.mdns.Publisher>,
+    watcher: std.sys.SignalWatcher,
+    move ledger_plain: DropLedger,
     server_cfg: DropServerConfig,
-    move watcher: std.sys.SignalWatcher,
-    move mdns: Option<drop.mdns.Publisher>,
-) -> u8 needs { std.sys.Host, std.tasks.Tasks, drop.cli.Keyboard } {
-    let expires_mono: u64 = monotonic_deadline(span_ns)
-    let status: drop.cli.LiveStatus = drop.cli.LiveStatus.new(expires_mono)
-    let cancel_source = std.tasks.CancelSource.new()
-    defer std.tasks.CancelSource.close(move cancel_source)
-    let BoundServer { listener, port: bound_port, stop: bound_stop } = bound
-    let outcome: StopEvent = scope {
-        let stop_share: StopSignal = stop_signal_share(bound_stop)
-        let listener_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(0)
-        let serve_task = move fork { serve_entry_from(listener_ch, bound_port, stop_signal_share(bound_stop), ledger.share(), activity.share(), server_cfg) }
-        let ticker_task = fork {
-            drop.cli.tick_until(expires_mono, cancel_source.token())
-            0u64
-        }
-        let drainer_task = fork {
-            drain_until_cancelled(activity.share(), expires_mono, cancel_source.token())
-        }
-        let pub_ch: std.sync.Channel<drop.mdns.Publisher> = std.sync.Channel.new(0)
-        let mdns_task = move fork { drop.mdns.run_publisher_from(pub_ch, cancel_source.token()) }
-        match move mdns {
-            .Some(publisher) => {
-                let _pub_sent: bool = match std.sync.Channel.send(pub_ch, move publisher) {
-                    .Ok(()) => true,
-                    .Err(.Closed { item }) => {
-                        drop.mdns.close_publisher(move item)
-                        false
-                    },
-                    .Err(.Full { item }) => {
-                        drop.mdns.close_publisher(move item)
-                        false
-                    },
-                }
-            },
-            .None => {},
-        }
-        let _listener_sent: bool = match std.sync.Channel.send(listener_ch, move listener) {
-            .Ok(()) => true,
-            .Err(.Closed { item }) => {
-                std.sys.Net.close_quiet(move item)
-                false
-            },
-            .Err(.Full { item }) => {
-                std.sys.Net.close_quiet(move item)
-                false
-            },
-        }
-        let _started = try {
-            status.start()?
-            true
-        } catch { std.sys.IoError { .. } => false }
-        let event: StopEvent = try { .Reason(drop.cli.wait_for_stop_watching(move watcher, duration)?) } catch { e => .Failed(io_message(e)) }
-        let _stopped = try {
-            status.stop()?
-            true
-        } catch { std.sys.IoError { .. } => false }
-        cancel_source.cancel()
-        stop_now(stop_share)
-        let serve_error: Option<str> = std.tasks.Task.join_ok(move serve_task)
-        let _ticker_done: u64 = std.tasks.Task.join_ok(move ticker_task)
-        let _drainer_done: u64 = std.tasks.Task.join_ok(move drainer_task)
-        std.sync.Channel.close(pub_ch)
-        let _mdns_done: u64 = std.tasks.Task.join_ok(move mdns_task)
-        release_stop_signal(move stop_share)
-        release_stop_signal(move bound_stop)
-        std.sync.Channel.close(listener_ch)
-        std.sync.Channel.close_drain(move listener_ch) { move item => std.sys.Net.close_quiet(move item) }
-        std.sync.Channel.close_drain(move pub_ch) { move item => drop.mdns.close_publisher(move item) }
-        drain_activity(activity, mut status)
-        ledger.with_mutex { mut l => l.clear() }
-        let final_event: StopEvent = match event {
-            .Failed(m) => .Failed(m),
-            .Reason(reason) => match serve_error {
-                .Some(m) => .Failed(m),
-                .None => .Reason(reason),
-            },
-        }
-        final_event
+    duration: std.time.Duration,
+    expires_mono: u64,
+) -> drop.cli.StopReason needs { std.sys.Host, std.tasks.Tasks, drop.cli.Keyboard } fails { RunError } {
+    let ledger: std.sync.Shared<std.sync.Mutex<DropLedger>> = std.sync.Shared.new_mutex<DropLedger>(move ledger_plain)
+    defer std.sync.Shared.release_mutex(move ledger)
+    let activity: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move activity)
+    let helpers = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move helpers)
+    let (stopped, serve_error): (Result<drop.cli.StopReason, str>, Option<std.sys.IoError>) = scope {
+        let serving = fork { server.serve(ledger, activity, server_cfg) }
+        let status = fork { drop.cli.run_live_status(activity, expires_mono, helpers.token()) }
+        let answering = fork { answer_alias_queries(publisher, helpers.token()) }
+        let stopped: Result<drop.cli.StopReason, str> =
+            try { .Ok(drop.cli.wait_for_stop_watching(watcher, duration)?) } catch { e => .Err(io_message(e)) }
+        server.stop()
+        let serve_error: Option<std.sys.IoError> = std.tasks.Task.join_ok(move serving)
+        helpers.cancel()
+        std.tasks.Task.join_ok(move status)
+        std.tasks.Task.join_ok(move answering)
+        (stopped, serve_error)
     }
-    std.sync.Shared.release_mutex(move ledger)
-    std.sync.Shared.release_mutex(move activity)
-    match outcome {
-        .Failed(message) => report_error(message),
-        .Reason(reason) => {
-            if write_stdout("  ${goodbye_for(reason)}\n") { 0 } else { 1 }
-        },
+    let reason: drop.cli.StopReason = match stopped {
+        .Ok(r) => r,
+        .Err(message) => fail RunError { message },
+    }
+    if serve_error is .Some(e) {
+        fail RunError { message: io_message(e) }
+    }
+    reason
+}
+
+priv fn answer_alias_queries(publisher: Option<drop.mdns.Publisher>, token: std.tasks.CancelToken) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    match publisher {
+        .Some(p) => p.answer(token),
+        .None => {},
     }
 }
 
-priv fn open_stop_watcher() -> Result<std.sys.SignalWatcher, str> needs { std.sys.Signals } {
+priv fn open_stop_watcher() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { RunError } {
     try {
-        .Ok(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+        std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
     } catch {
-        e => .Err(io_message(e)),
+        e => fail RunError { message: io_message(e) },
     }
 }
 
@@ -286,128 +128,65 @@ priv fn close_watcher_quiet(move watcher: std.sys.SignalWatcher) needs { std.sys
     } catch { std.sys.IoError { .. } => false }
 }
 
-priv fn serve_entry_from(
-    ch: std.sync.Channel<std.os.Fd>,
-    port: u16,
-    move stop: StopSignal,
-    move ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
-    move activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
-    config: DropServerConfig,
-) -> Option<str> needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
-    let fd = try { ch.recv()? } catch { std.sync.ChannelClosed { .. } => {
-        release_stop_signal(move stop)
-        std.sync.Shared.release_mutex(move ledger)
-        std.sync.Shared.release_mutex(move activity)
-        return .Some("server listener closed before start")
-    } }
-    let bound = BoundServer { listener: fd, port: port, stop: stop }
-    serve_entry(move bound, ledger, activity, config)
-}
-
-priv fn serve_entry(
-    move bound: BoundServer,
-    move ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
-    move activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
-    config: DropServerConfig,
-) -> Option<str> needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
-    let failed: Option<str> = try {
-        serve(move bound, ledger, activity, config)?
-        .None
-    } catch {
-        e => .Some(io_message(e))
-    }
-    std.sync.Shared.release_mutex(move ledger)
-    std.sync.Shared.release_mutex(move activity)
-    failed
-}
-
-priv fn drain_until_cancelled(
-    move activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
-    expires_mono: u64,
-    token: std.tasks.CancelToken,
-) -> u64 needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
-    defer std.sync.Shared.release_mutex(move activity)
-    let status: drop.cli.LiveStatus = drop.cli.LiveStatus.new(expires_mono)
-    loop {
-        if token.is_cancelled() {
-            return 0
-        }
-        drain_activity(activity, mut status)
-        std.sys.Clock.sleep(std.time.millis(50))
-    }
-}
-
-priv fn drain_activity(
-    activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
-    mut status: drop.cli.LiveStatus,
-) -> () needs { std.sys.Clock, std.sys.Stdio } {
-    let messages: Vec<str> = activity.with_mutex { mut v => std.mem.take(mut v) }
-    for message in messages {
-        let _logged = try {
-            status.log(message)?
-            true
-        } catch { std.sys.IoError { .. } => false }
-    }
-}
-
-priv fn load_content(path: str) -> Result<DropContent, str> needs { std.sys.Fs, std.sys.Clock } {
+priv fn load_content(raw_path: str) -> DropContent needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock } fails { RunError } {
+    let path: str = try { resolve_path(raw_path)? } catch { e => fail RunError { message: io_message(e) } }
     try {
-        .Ok(load_file(path)?)
+        load_file(path)?
     } catch {
-        std.sys.IoError { kind, path: failed_path } => .Err("Cannot read $path: ${node_io_message(kind, failed_path)}"),
-        tar.Error.Truncated { .. } => .Err("Cannot read $path: truncated tar archive"),
-        tar.Error.Checksum { .. } => .Err("Cannot read $path: tar checksum mismatch"),
-        tar.Error.BadNumber { .. } => .Err("Cannot read $path: invalid tar number"),
-        tar.Error.NumberOverflow { .. } => .Err("Cannot read $path: tar number overflow"),
-        tar.Error.BadMagic { .. } => .Err("Cannot read $path: invalid tar header"),
-        tar.Error.UnsupportedType { .. } => .Err("Cannot read $path: unsupported tar entry type"),
-        tar.Error.EntryOverrun { .. } => .Err("Cannot read $path: tar entry overrun"),
-        tar.Error.EntryUnderrun { .. } => .Err("Cannot read $path: tar entry underrun"),
-        tar.Error.TooLarge { .. } => .Err("Cannot read $path: tar entry too large"),
-        tar.Error.PaxMalformed { .. } => .Err("Cannot read $path: malformed tar pax header"),
-        tar.Error.PathRejected { .. } => .Err("Cannot read $path: tar path rejected"),
-        tar.Error.LinkRejected { .. } => .Err("Cannot read $path: tar link rejected"),
-        tar.Error.WrongState { .. } => .Err("Cannot read $path: invalid tar state"),
+        std.sys.IoError { kind, path: failed_path } => fail RunError { message: "Cannot read $path: ${node_io_message(kind, failed_path)}" },
+        tar.Error.Truncated { .. } => fail RunError { message: "Cannot read $path: truncated tar archive" },
+        tar.Error.Checksum { .. } => fail RunError { message: "Cannot read $path: tar checksum mismatch" },
+        tar.Error.BadNumber { .. } => fail RunError { message: "Cannot read $path: invalid tar number" },
+        tar.Error.NumberOverflow { .. } => fail RunError { message: "Cannot read $path: tar number overflow" },
+        tar.Error.BadMagic { .. } => fail RunError { message: "Cannot read $path: invalid tar header" },
+        tar.Error.UnsupportedType { .. } => fail RunError { message: "Cannot read $path: unsupported tar entry type" },
+        tar.Error.EntryOverrun { .. } => fail RunError { message: "Cannot read $path: tar entry overrun" },
+        tar.Error.EntryUnderrun { .. } => fail RunError { message: "Cannot read $path: tar entry underrun" },
+        tar.Error.TooLarge { .. } => fail RunError { message: "Cannot read $path: tar entry too large" },
+        tar.Error.PaxMalformed { .. } => fail RunError { message: "Cannot read $path: malformed tar pax header" },
+        tar.Error.PathRejected { .. } => fail RunError { message: "Cannot read $path: tar path rejected" },
+        tar.Error.LinkRejected { .. } => fail RunError { message: "Cannot read $path: tar link rejected" },
+        tar.Error.WrongState { .. } => fail RunError { message: "Cannot read $path: invalid tar state" },
     }
 }
 
-priv fn list_interfaces() -> Result<Vec<ifaddrs.Interface>, str> needs { ifaddrs.Host } {
+priv fn list_interfaces() -> Vec<ifaddrs.Interface> needs { ifaddrs.Host } fails { RunError } {
     try {
-        .Ok(ifaddrs.list()?)
+        ifaddrs.list()?
     } catch {
-        std.os.Errno { code } => .Err(errno_message(code)),
+        std.os.Errno { code } => fail RunError { message: errno_message(code) },
     }
 }
 
-priv fn pick_advertised(interfaces: [ifaddrs.Interface], preference: Option<str>) -> Result<str, str> {
+priv fn pick_advertised(interfaces: [ifaddrs.Interface], preference: Option<str>) -> str fails { RunError } {
     try {
-        .Ok(pick_lan_address(interfaces, preference)?)
+        pick_lan_address(interfaces, preference)?
     } catch {
-        PickError { message } => .Err(message),
+        PickError { message } => fail RunError { message },
     }
 }
 
-priv fn new_ledger() -> Result<DropLedger, str> needs { std.sys.Random } {
+priv fn new_ledger() -> DropLedger needs { std.sys.Random } fails { RunError } {
     try {
-        .Ok(DropLedger.new()?)
+        DropLedger.new()?
     } catch {
-        e => .Err(io_message(e)),
+        e => fail RunError { message: io_message(e) },
     }
 }
 
-priv fn bind_for(port: u64) -> Result<BoundServer, str> needs { std.sys.Net } {
+priv fn bind_for(port: u64) -> DropServer needs { std.sys.Net } fails { RunError } {
     try {
-        .Ok(bind_server(port.to_u16())?)
+        bind_server(port.to_u16())?
     } catch {
-        e => .Err(bind_error_message(e)),
+        e => fail RunError { message: bind_error_message(e) },
     }
 }
 
-priv fn qr_for(url: str) -> Result<str, str> {
+priv fn qr_for(url: str) -> str fails { RunError } {
     try {
-        .Ok(drop.qr.render_qr(url)?)
+        drop.qr.render_qr(url)?
     } catch {
-        drop.qr.Error.TooLong { len } => .Err("URL too long for a QR code ($len bytes)"),
+        drop.qr.Error.TooLong { len } => fail RunError { message: "URL too long for a QR code ($len bytes)" },
     }
 }
 
@@ -418,26 +197,26 @@ priv fn drop_address_for(alias: Option<str>) -> Option<DropAddress> {
     }
 }
 
-priv fn publish_for(alias: Option<str>, host: str, port: u16) -> (Option<drop.mdns.Publisher>, bool) needs { std.sys.Net, drop.mdns.Reuse, std.sys.Stdio } {
+priv fn publish_for(alias: Option<str>, host: str, port: u16) -> Option<drop.mdns.Publisher> needs { std.sys.Net, drop.mdns.Reuse, std.sys.Stdio } {
     let name: str = match alias {
         .Some(n) => n,
-        .None => return (.None, false),
+        .None => return .None,
     }
     let ip = try {
         std.sys.Ipv4Addr.parse(host)?
     } catch {
         std.Malformed { .. } => {
             warn_alias_failure(name, "invalid address")
-            return (.None, false)
+            return .None
         },
     }
     let svc: drop.mdns.Service = drop.mdns.service_for(name, ip, port)
     let result = drop.mdns.publish(svc)
     match result {
-        .Ok(p) => (.Some(p), true),
+        .Ok(p) => .Some(p),
         .Err(m) => {
             warn_alias_failure(name, m)
-            (.None, false)
+            .None
         },
     }
 }
@@ -454,22 +233,22 @@ priv fn warn_alias_failure(alias: str, reason: str) needs { std.sys.Stdio } {
 
 priv fn close_maybe_publisher(move p: Option<drop.mdns.Publisher>) needs { std.sys.Net } {
     match move p {
-        .Some(publisher) => drop.mdns.close_publisher(move publisher),
+        .Some(publisher) => publisher.close(),
         .None => {},
     }
 }
 
 priv fn create_drop(
     mut ledger: DropLedger,
-    content: DropContent,
+    move content: DropContent,
     duration: std.time.Duration,
     address: Option<DropAddress>,
-) -> Result<Drop, str> needs { std.sys.Clock, std.sys.Random } {
+) -> Drop needs { std.sys.Clock, std.sys.Random } fails { RunError } {
     try {
-        .Ok(ledger.create(content, duration, address)?)
+        ledger.create(move content, duration, address)?
     } catch {
-        CreateError.SlugExhausted => .Err("Could not find a free slug after 100 attempts"),
-        std.os.Errno { code } => .Err(errno_message(code)),
+        CreateError.SlugExhausted => fail RunError { message: "Could not find a free slug after 100 attempts" },
+        std.os.Errno { code } => fail RunError { message: errno_message(code) },
     }
 }
 
@@ -621,12 +400,11 @@ test "duration converts to nanoseconds" {
 }
 
 test "missing file message wraps the stat error" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test } {
-        let result = load_content("/definitely-missing-drop-file-31.txt")
-        let message: str = match result {
-            .Ok(_) => "",
-            .Err(m) => m,
-        }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.FsSys, std.sys.Clock.Test } {
+        let message: str = try {
+            let _content = load_content("/definitely-missing-drop-file-31.txt")?
+            ""
+        } catch { RunError { message } => message }
         assert message == "Cannot read /definitely-missing-drop-file-31.txt: ENOENT: no such file or directory, stat '/definitely-missing-drop-file-31.txt'"
     }
 }

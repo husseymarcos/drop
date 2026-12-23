@@ -110,10 +110,10 @@ pub fn Parser.feed(mut p: Parser, chunk: [u8]) -> Vec<Part> fails { MultipartErr
     out
 }
 
-/// Whether the part currently being read is a file part (`file` with a
-/// filename), so callers can enforce caps on file bytes mid-stream.
-pub fn Parser.current_is_file(p: Parser) -> bool {
-    p.cur_name == "file" && p.cur_filename is .Some(_)
+/// Whether the part currently being read is a file sent under `field`, so
+/// callers can enforce caps on file bytes mid-stream.
+pub fn Parser.current_is_file(p: Parser, field: str) -> bool {
+    p.cur_name == field && p.cur_filename is .Some(_)
 }
 
 /// Confirmed payload bytes of the current part received so far: in a

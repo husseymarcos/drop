@@ -162,12 +162,7 @@ test "keeps the upload path closed unless uploads land" {
 test "serves a root drop at the root path instead of the landing page" {
     provide { std.sys.Clock.Test, drop.MovingRandom } {
         let ledger = DropLedger.new()?
-        let content = DropContent {
-            file_name: "bedtimestory.txt",
-            mime_type: "text/plain",
-            size: 13u64,
-            source: .BytesNear { bytes: std.bytes.of_str("bedtimestory\n") },
-        }
+        let content = DropContent.uploaded("bedtimestory.txt", "text/plain", std.bytes.of_str("bedtimestory\n"))
         let drop = ledger.create(content, std.time.millis(300000), .Some(.Root))?
         assert drop.address == .Root
         let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
@@ -184,12 +179,7 @@ test "serves a root drop at the root path instead of the landing page" {
 test "download query honors the first download value" {
     provide { std.sys.Clock.Test, drop.MovingRandom } {
         let ledger = DropLedger.new()?
-        let content = DropContent {
-            file_name: "a.txt",
-            mime_type: "text/plain",
-            size: 1u64,
-            source: .BytesNear { bytes: std.bytes.of_str("x") },
-        }
+        let content = DropContent.uploaded("a.txt", "text/plain", std.bytes.of_str("x"))
         let drop = ledger.create(content, std.time.millis(60000), .None)?
         let addr: DropAddress = drop.address.clone()
         let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)

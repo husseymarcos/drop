@@ -116,18 +116,18 @@ test "shows html and placeholder names as plain text" {
 
 test "embedded assets match source files" {
     provide { std.sys.Host } {
-        assert file_text("../src/views/root.html")? == ROOT_HTML
-        assert file_text("../src/views/download.html")? == DOWNLOAD_HTML
-        assert file_text("../src/views/not-found.html")? == NOT_FOUND_HTML
-        assert file_text("../src/views/expired.html")? == EXPIRED_HTML
-        assert file_text("../src/views/fonts.css")? == FONTS_CSS
-        assert file_text("../src/views/ticket.css")? == TICKET_CSS
-        assert file_text("../src/views/countdown.js")? == COUNTDOWN_JS
-        assert file_text("../src/views/ticket.js")? == TICKET_JS
-        assert file_text("../src/views/upload.js")? == UPLOAD_JS
-        assert file_text("../src/views/favicon.svg")? == FAVICON_SVG
-        assert std.bytes.cmp(file_bytes("../src/views/fonts/figtree.woff2")?, FIGTREE_FONT) == .Equal
-        assert std.bytes.cmp(file_bytes("../src/views/fonts/fredoka.woff2")?, FREDOKA_FONT) == .Equal
+        assert file_text("../views/root.html")? == ROOT_HTML
+        assert file_text("../views/download.html")? == DOWNLOAD_HTML
+        assert file_text("../views/not-found.html")? == NOT_FOUND_HTML
+        assert file_text("../views/expired.html")? == EXPIRED_HTML
+        assert file_text("../views/fonts.css")? == FONTS_CSS
+        assert file_text("../views/ticket.css")? == TICKET_CSS
+        assert file_text("../views/countdown.js")? == COUNTDOWN_JS
+        assert file_text("../views/ticket.js")? == TICKET_JS
+        assert file_text("../views/upload.js")? == UPLOAD_JS
+        assert file_text("../views/favicon.svg")? == FAVICON_SVG
+        assert std.bytes.cmp(file_bytes("../views/fonts/figtree.woff2")?, FIGTREE_FONT) == .Equal
+        assert std.bytes.cmp(file_bytes("../views/fonts/fredoka.woff2")?, FREDOKA_FONT) == .Equal
     }
 }
 

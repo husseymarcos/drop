@@ -228,8 +228,8 @@ describe('isSourceCheckout', () => {
     expect(isSourceCheckout(await stagedRoot(['bin', 'scripts']))).toBe(false);
   });
 
-  it('is true when src/ or .git is present', async () => {
-    expect(isSourceCheckout(await stagedRoot(['src']))).toBe(true);
+  it('is true when blood/ or .git is present', async () => {
+    expect(isSourceCheckout(await stagedRoot(['blood']))).toBe(true);
     expect(isSourceCheckout(await stagedRoot(['bin', '.git']))).toBe(true);
   });
 });

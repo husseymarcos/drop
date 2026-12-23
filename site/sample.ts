@@ -1,5 +1,5 @@
-import '../src/views/countdown.js';
-import '../src/views/ticket.js';
+import '../views/countdown.js';
+import '../views/ticket.js';
 import { readSampleExpiry } from './sample-link.ts';
 
 type DropPage = { startTicket: (expiresAt: number) => void };

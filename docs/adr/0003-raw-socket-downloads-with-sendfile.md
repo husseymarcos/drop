@@ -22,6 +22,8 @@ Environment: Linux x86_64, 4 cores, Blood v0.0.19 (`#5e13f0cd`), loopback. Repea
 - **`std.sys.Host` as the `needs` of task code — rejected while prototyping.** `blood build` refused it: the worker reachability check rejects the non-shareable extern legs of the Host bundle from forked tasks. Task code must name the exact services it uses (`std.sys.Net`, `std.sys.Fs`, `std.sys.Poll`, `std.sys.Stdio`, `std.tasks.Tasks`). The root `main` may still hold `Host`.
 - **Moving a linear `Fd` into `fork` — rejected by the ownership checker.** The prototype pre-spawns a bounded worker pool (64 tasks) that `recv`s connection fds from a `Channel`; the accept loop `send`s each accepted fd. Alternatives tried and refused by `blood check`: moving the fd into the fork job, and borrowing a per-iteration slot across the loop back-edge.
 
+> Update: a forked task may *borrow* a struct that owns the `Fd`. `DropServer.serve` does that, so the listener no longer travels over a channel. Accepted connections still do.
+
 ## Consequences and interface sketch for the server/download issues
 
 The server issues (#28-#30) should build on this shape instead of `pkg/http`'s server loop:

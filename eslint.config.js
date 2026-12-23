@@ -46,7 +46,7 @@ export default [
     },
   },
   {
-    files: ['site/**/*.ts', 'src/views/*.js'],
+    files: ['site/**/*.ts', 'views/*.js'],
     languageOptions: {
       globals: {
         document: 'readonly',

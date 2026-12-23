@@ -1,12 +1,7 @@
 namespace drop
 
 priv fn srv_content(file_name: str, text: str) -> DropContent {
-    DropContent {
-        file_name: file_name.clone(),
-        mime_type: "text/plain",
-        size: text.len(),
-        source: .BytesNear { bytes: std.bytes.of_str(text) },
-    }
+    DropContent.uploaded(file_name, "text/plain", std.bytes.of_str(text))
 }
 
 priv fn srv_repeated_bytes(byte: u8, count: u64) -> Vec<u8> {
@@ -183,30 +178,6 @@ priv fn srv_log_has(activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>, message
     activity.with_mutex { mut v => v.contains(message) }
 }
 
-priv fn srv_serve_from(
-    ch: std.sync.Channel<std.os.Fd>,
-    port: u16,
-    move stop: StopSignal,
-    move ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
-    move activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
-    config: DropServerConfig,
-) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
-    let fd = try { ch.recv()? } catch { std.sync.ChannelClosed { .. } => {
-        release_stop_signal(move stop)
-        std.sync.Shared.release_mutex(move ledger)
-        std.sync.Shared.release_mutex(move activity)
-        return false
-    } }
-    let bound = BoundServer { listener: fd, port: port, stop: stop }
-    let served: bool = try {
-        serve(move bound, ledger, activity, config)?
-        true
-    } catch { std.sys.IoError { .. } => false }
-    std.sync.Shared.release_mutex(move ledger)
-    std.sync.Shared.release_mutex(move activity)
-    served
-}
-
 priv enum SrvScenario {
     Start,
     Missing,
@@ -256,47 +227,23 @@ priv fn srv_run_scenario(port: u16, scenario: SrvScenario, activity: std.sync.Sh
 }
 
 priv fn srv_with_server(
-    move bound: BoundServer,
+    move bound: DropServer,
     ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
     config: DropServerConfig,
     scenario: SrvScenario,
 ) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.sys.Clock.TestControl } fails { std.Malformed } {
-    let BoundServer { listener, port, stop: bound_stop } = bound
-    let stop = stop_signal_share(bound_stop)
+    defer bound.close()
     let activity = std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
-    let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(0)
-    let (outcome, joined_ok): (Result<bool, std.Malformed>, bool) = scope {
-        let task = move fork { srv_serve_from(ch, port, stop_signal_share(bound_stop), ledger.share(), activity.share(), config) }
-        let sent_ok: bool = match ch.send(move listener) {
-            .Ok(()) => true,
-            .Err(.Closed { item }) => {
-                std.sys.Net.close_quiet(move item)
-                false
-            },
-            .Err(.Full { item }) => {
-                std.sys.Net.close_quiet(move item)
-                false
-            },
-        }
-        let outcome: Result<bool, std.Malformed> = if sent_ok {
-            try { .Ok(srv_run_scenario(port, scenario, activity)?) } catch { err => .Err(err) }
-        } else {
-            .Ok(false)
-        }
-        stop_now(stop)
-        let joined_ok: bool = match std.tasks.Task.join(move task) {
-            .Ok(served) => served,
-            .Err(_) => false,
-        }
-        std.sync.Channel.close(ch)
-        release_stop_signal(move stop)
-        (outcome, joined_ok)
+    let (outcome, serve_error): (Result<bool, std.Malformed>, Option<std.sys.IoError>) = scope {
+        let serving = fork { bound.serve(ledger, activity, config) }
+        let outcome: Result<bool, std.Malformed> =
+            try { .Ok(srv_run_scenario(bound.port, scenario, activity)?) } catch { err => .Err(err) }
+        bound.stop()
+        (outcome, std.tasks.Task.join_ok(move serving))
     }
-    std.sync.Channel.close_drain(move ch) { move item => std.sys.Net.close_quiet(move item) }
     std.sync.Shared.release_mutex(move activity)
-    release_stop_signal(move bound_stop)
     match outcome {
-        .Ok(body_ok) => body_ok && joined_ok,
+        .Ok(body_ok) => body_ok && serve_error is .None,
         .Err(e) => fail e,
     }
 }
@@ -693,17 +640,14 @@ test "accepts an exactly-at-cap upload split inside the closing boundary" {
     }
 }
 
-test "start returns url and port from bind" {
+test "serves on the port bind reports" {
     provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.SystemEnv } {
-        assert server_url("127.0.0.1", 80u16) == "http://127.0.0.1"
-        assert server_url("127.0.0.1", 8080u16) == "http://127.0.0.1:8080"
         let ledger = DropLedger.new()?
         let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
         errdefer { std.sync.Shared.release_mutex(move shared) }
         let bound = bind_server(0u16)?
         let port = bound.port
         assert port > 0
-        assert server_url("127.0.0.1", port).starts_with("http://127.0.0.1:")
         let ok: bool = srv_with_server(move bound, shared, srv_config(false, 5000), .Start)?
         assert ok
         std.sync.Shared.release_mutex(move shared)
@@ -721,11 +665,11 @@ test "bind picks the next port when the preferred one is in use" {
         let first = bind_server(0u16)?
         let taken = first.port
         let second = try { bind_server(taken)? } catch { err => {
-            close_bound(move first)
+            first.close()
             fail err
         } }
         let ports_ok: bool = second.port != taken && second.port > 0
-        close_bound(move first)
+        first.close()
         let ok: bool = srv_with_server(move second, shared, srv_config(false, 5000), .Missing)?
         assert ok && ports_ok
         std.sync.Shared.release_mutex(move shared)
@@ -952,12 +896,8 @@ test "a file unlinked mid-download ends the transfer short" {
 test "an in-memory download never sends past its advertised size" {
     provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.SystemEnv } {
         let ledger = DropLedger.new()?
-        let content = DropContent {
-            file_name: "a.txt",
-            mime_type: "text/plain",
-            size: 2,
-            source: .BytesNear { bytes: std.bytes.of_str("abc") },
-        }
+        let content = srv_content("a.txt", "abc")
+        content.size = 2
         let drop = ledger.create(content, std.time.millis(60000), .None)?
         let addr: DropAddress = drop.address.clone()
         let target: str = "${addr.path()}?download=1"

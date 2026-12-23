@@ -38,14 +38,14 @@ pub fn wait_for_stop(
     duration: std.time.Duration,
 ) -> StopReason needs { std.sys.Clock, std.sys.Signals, std.tasks.Tasks, Keyboard } fails { std.sys.IoError } {
     let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
-    wait_for_stop_watching(move watcher, duration)?
+    defer std.sys.SignalWatcher.close(move watcher)?
+    wait_for_stop_watching(watcher, duration)?
 }
 
 pub fn wait_for_stop_watching(
-    move watcher: std.sys.SignalWatcher,
+    watcher: std.sys.SignalWatcher,
     duration: std.time.Duration,
 ) -> StopReason needs { std.sys.Clock, std.sys.Signals, std.tasks.Tasks, Keyboard } fails { std.sys.IoError } {
-    defer std.sys.SignalWatcher.close(move watcher)?
     let interactive = Keyboard.is_tty()
     if interactive {
         Keyboard.enter_raw()?

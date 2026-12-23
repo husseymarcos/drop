@@ -2,8 +2,10 @@ namespace drop
 
 /// One download ready to stream: the file name, MIME type and exact size
 /// for the response head, where the bytes come from, and the activity-log
-/// line the server reports when the download starts.
+/// line the server reports when the download starts. `address` is where
+/// the ledger finds stored bytes.
 pub struct DownloadPlan {
+    pub address: DropAddress,
     pub file_name: str,
     pub mime_type: str,
     pub size: u64,
@@ -27,43 +29,35 @@ pub fn show(
     address: DropAddress,
     wants_download: bool,
 ) -> ShowOutcome needs { std.sys.Clock } {
-    let (meta, expired) = ledger.with_mutex { l => DropLedger.resolve_meta(l, address.clone()) }
-    match meta {
-        .Some(meta) => {
-            if !wants_download {
-                .Page(download_page_response(meta))
-            } else {
-                let source = ledger.with_mutex { l => DropLedger.resolve_source(l, address) }
-                match source {
-                    .Some(source) => .Download(DownloadPlan {
-                        file_name: meta.file_name.clone(),
-                        mime_type: meta.mime_type.clone(),
-                        size: meta.file_size,
-                        source: source,
-                        log_message: "Download started: ${meta.file_name}",
-                    }),
-                    .None => .Page(expired_response()),
-                }
-            }
-        },
-        .None => {
-            if expired {
-                .Page(expired_response())
-            } else {
-                .Page(not_found_response())
-            }
-        },
+    let found = ledger.with_mutex { l =>
+        l.look_up(address) { drop, source =>
+            let wanted: Option<DownloadSource> = if wants_download { .Some(source.clone()) } else { .None }
+            (drop.clone(), wanted)
+        }
+    }
+    match found {
+        .Live((drop, .Some(source))) => .Download(DownloadPlan {
+            address: drop.address.clone(),
+            file_name: drop.file_name.clone(),
+            mime_type: drop.mime_type.clone(),
+            size: drop.file_size,
+            source: source,
+            log_message: "Download started: ${drop.file_name}",
+        }),
+        .Live((drop, .None)) => .Page(download_page_response(drop)),
+        .Expired => .Page(expired_response()),
+        .Unknown => .Page(not_found_response()),
     }
 }
 
-priv fn download_page_response(meta: CreatedDrop) -> PageResponse {
+priv fn download_page_response(drop: Drop) -> PageResponse {
     let html: str = render_template(
         .Download,
         TemplateContext {
-            filename: .Some(meta.file_name.clone()),
-            size: .Some(format_bytes(meta.file_size)),
-            path: .Some(meta.address.path()),
-            expires_at: .Some(format_iso8601(meta.expires_at)),
+            filename: .Some(drop.file_name.clone()),
+            size: .Some(drop.size_label()),
+            path: .Some(drop.address.path()),
+            expires_at: .Some(format_iso8601(drop.expires_at)),
         },
     )
     html_response(html, 200)

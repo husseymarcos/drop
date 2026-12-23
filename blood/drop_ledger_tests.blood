@@ -1,11 +1,17 @@
 namespace drop
 
 priv fn text_content(file_name: str, byte: u8) -> DropContent {
-    DropContent {
-        file_name: file_name.clone(),
-        mime_type: "text/plain",
-        size: 1u64,
-        source: .BytesNear { bytes: [byte] },
+    DropContent.uploaded(file_name, "text/plain", [byte])
+}
+
+/// What `address` leads to, as "live", "expired" or "unknown".
+priv fn state_of(ledger: DropLedger, address: DropAddress) -> str needs { std.sys.Clock } {
+    let found = ledger.look_up(address) { drop, _source => drop.address == address }
+    match found {
+        .Live(true) => "live",
+        .Live(false) => "another drop",
+        .Expired => "expired",
+        .Unknown => "unknown",
     }
 }
 
@@ -70,9 +76,9 @@ test "hides a drop once its duration elapses" {
     provide { std.sys.Clock.Test, drop.MovingRandom } {
         let ledger = DropLedger.new()?
         let drop = ledger.create(text_content("f.txt", 97u8), std.time.millis(1000), .None)?
-        assert ledger.resolve(drop.address).is_some()
+        assert state_of(ledger, drop.address) == "live"
         std.sys.Clock.Test.advance(std.time.millis(1001))
-        assert ledger.resolve(drop.address).is_none()
+        assert state_of(ledger, drop.address) == "expired"
     }
 }
 
@@ -81,7 +87,7 @@ test "keeps a drop available before it expires" {
         let ledger = DropLedger.new()?
         let drop = ledger.create(text_content("f.txt", 97u8), std.time.millis(60000), .None)?
         std.sys.Clock.Test.advance(std.time.millis(59999))
-        assert ledger.resolve(drop.address).is_some()
+        assert state_of(ledger, drop.address) == "live"
     }
 }
 
@@ -90,18 +96,7 @@ test "expires at the exact expiry instant" {
         let ledger = DropLedger.new()?
         let drop = ledger.create(text_content("f.txt", 97u8), std.time.millis(1000), .None)?
         std.sys.Clock.Test.advance(std.time.millis(1000))
-        assert ledger.resolve(drop.address).is_none()
-        assert ledger.has_expired(drop.address)
-    }
-}
-
-test "reports expiry state" {
-    provide { std.sys.Clock.Test, drop.MovingRandom } {
-        let ledger = DropLedger.new()?
-        let drop = ledger.create(text_content("f.txt", 97u8), std.time.millis(5000), .None)?
-        assert !ledger.has_expired(drop.address)
-        std.sys.Clock.Test.advance(std.time.millis(5001))
-        assert ledger.has_expired(drop.address)
+        assert state_of(ledger, drop.address) == "expired"
     }
 }
 
@@ -110,7 +105,7 @@ test "stores a drop at the root address when alias is used" {
         let ledger = DropLedger.new()?
         let drop = ledger.create(text_content("bedtimestory.txt", 97u8), std.time.millis(300000), .Some(.Root))?
         assert drop.address == .Root
-        assert ledger.resolve(.Root).is_some()
+        assert state_of(ledger, .Root) == "live"
     }
 }
 
@@ -118,15 +113,14 @@ test "does not resolve a slug drop at the root address" {
     provide { std.sys.Clock.Test, drop.MovingRandom } {
         let ledger = DropLedger.new()?
         ledger.create(text_content("bedtimestory.txt", 97u8), std.time.millis(300000), .None)?
-        assert ledger.resolve(.Root).is_none()
+        assert state_of(ledger, .Root) == "unknown"
     }
 }
 
 test "returns undefined for non-existent sessions" {
     provide { std.sys.Clock.Test, drop.MovingRandom } {
         let ledger = DropLedger.new()?
-        assert ledger.resolve(.Slug { value: "non-existent" }).is_none()
-        assert !ledger.has_expired(.Slug { value: "non-existent" })
+        assert state_of(ledger, .Slug { value: "non-existent" }) == "unknown"
     }
 }
 
@@ -136,13 +130,13 @@ test "removes all drops on clear" {
         let a = ledger.create(text_content("f.txt", 97u8), std.time.millis(300000), .None)?
         let b = ledger.create(text_content("f.txt", 97u8), std.time.millis(300000), .None)?
         let c = ledger.create(text_content("f.txt", 97u8), std.time.millis(300000), .None)?
-        assert ledger.resolve(a.address).is_some()
-        assert ledger.resolve(b.address).is_some()
-        assert ledger.resolve(c.address).is_some()
+        assert state_of(ledger, a.address) == "live"
+        assert state_of(ledger, b.address) == "live"
+        assert state_of(ledger, c.address) == "live"
         ledger.clear()
-        assert ledger.resolve(a.address).is_none()
-        assert ledger.resolve(b.address).is_none()
-        assert ledger.resolve(c.address).is_none()
+        assert state_of(ledger, a.address) == "unknown"
+        assert state_of(ledger, b.address) == "unknown"
+        assert state_of(ledger, c.address) == "unknown"
     }
 }
 
@@ -168,8 +162,8 @@ test "retries generation when a candidate slug is already taken" {
         let first = ledger.create(text_content("f.txt", 97u8), std.time.millis(300000), .None)?
         let second = ledger.create(text_content("f.txt", 97u8), std.time.millis(300000), .None)?
         assert second.address != first.address
-        assert ledger.resolve(first.address).is_some()
-        assert ledger.resolve(second.address).is_some()
+        assert state_of(ledger, first.address) == "live"
+        assert state_of(ledger, second.address) == "live"
     }
 }
 
@@ -202,8 +196,8 @@ test "never resolves at or after expiry" (seed: u64) {
                 .None,
             )?
             std.sys.Clock.Test.advance(std.time.millis(advance_ms.to_i64()))
-            assert ledger.resolve(drop.address).is_some() == (advance_ms < duration_ms)
-            assert ledger.has_expired(drop.address) == (advance_ms >= duration_ms)
+            let expected: str = if advance_ms < duration_ms { "live" } else { "expired" }
+            assert state_of(ledger, drop.address) == expected
         }
     }
 }
@@ -214,6 +208,22 @@ test "succeeds when the hundredth slug candidate is free" {
         let first = ledger.create(text_content("f.txt", 97u8), std.time.millis(300000), .None)?
         let second = ledger.create(text_content("f.txt", 97u8), std.time.millis(300000), .None)?
         assert second.address != first.address
-        assert ledger.resolve(second.address).is_some()
+        assert state_of(ledger, second.address) == "live"
+    }
+}
+
+test "reads a stored file in pieces until the ledger is cleared" {
+    provide { std.sys.Clock.Test, drop.MovingRandom } {
+        let ledger = DropLedger.new()?
+        let content = DropContent.uploaded("f.txt", "text/plain", std.bytes.of_str("abcde"))
+        let drop = ledger.create(content, std.time.millis(1000), .None)?
+        assert ledger.read_stored(drop.address, 0, 0, 3) == std.bytes.of_str("abc")
+        assert ledger.read_stored(drop.address, 0, 3, 3) == std.bytes.of_str("de")
+        assert ledger.read_stored(drop.address, 0, 5, 3).is_empty()
+        assert ledger.read_stored(drop.address, 1, 0, 3).is_empty()
+        std.sys.Clock.Test.advance(std.time.millis(1001))
+        assert ledger.read_stored(drop.address, 0, 3, 3) == std.bytes.of_str("de")
+        ledger.clear()
+        assert ledger.read_stored(drop.address, 0, 0, 3).is_empty()
     }
 }

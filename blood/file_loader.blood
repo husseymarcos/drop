@@ -32,6 +32,7 @@ priv fn file_content(path: str, size: u64) -> DropContent {
         mime_type: mime_type_for(path),
         size: size,
         source: .FileNear { path: path.clone() },
+        stored: [],
     }
 }
 
@@ -63,7 +64,7 @@ pub fn load_directory(directory_path: str) -> DropContent needs { std.sys.Fs, st
             fail std.sys.io(.Invalid, full)
         }
     }
-    build_tar_content(move entries, base_name(directory_path))?
+    build_tar_content(move entries, [], base_name(directory_path))?
 }
 
 priv fn list_archive_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {

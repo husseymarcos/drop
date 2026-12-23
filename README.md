@@ -75,7 +75,7 @@ The npm package installs the same native Blood binary: its postinstall step down
 
 ## How it works
 
-1. Drop starts a small HTTP server on your machine and picks the address other devices can reach. (The shipped binary is the native Blood build; in development the same app runs on [`Bun.serve`](https://bun.sh/docs/api/http).)
+1. Drop starts a small HTTP server on your machine and picks the address other devices can reach.
 2. It prints the link and a QR code that encodes the numeric-IP link.
 3. Downloads stream straight from disk (folders as a tar built on the fly), so a 1 GB file doesn't need 1 GB of memory.
 4. When time is up, Drop stops the server and exits.
@@ -85,17 +85,20 @@ See [ARCHITECTURE.md](./ARCHITECTURE.md) for the module layout.
 ## Development
 
 ```bash
+cd blood
+blood pkg fetch && blood build  # native binary at blood/drop
+blood check && blood lint && blood test
+cd ..
+
 bun install
-bun test            # tests
-bunx eslint .       # lint
-bunx tsc --noEmit   # types
-bun run compile     # standalone binary in dist/drop
-bun run site:build  # landing page in out/site (Vercel deploys this)
+DROP_BIN=blood/drop bun test    # contract, npm, installer and site tests
+bun run check                   # lint and types for the site and tests
+bun run site:build              # landing page in out/site (Vercel deploys this)
 ```
 
-On macOS, sign a locally compiled binary before running it: `codesign --remove-signature dist/drop && codesign -s - dist/drop`.
+Drop is written in [Blood](https://github.com/anomalyco/blood). [blood/AGENTS.md](./blood/AGENTS.md) has the pinned compiler and how to install it. The pages people see live in `views/`; after editing them, run `python3 blood/generate_views.py`.
 
-Releases: bump `version` in `package.json`, then push a matching `v*` tag. The release workflow builds and signs the binaries, writes `checksums.txt`, and publishes a GitHub Release.
+Releases: bump `version` in `package.json`, `blood/main.blood` and `blood/package.blood`, then push a matching `v*` tag. The release workflow builds and signs the binaries, writes `checksums.txt`, and publishes a GitHub Release.
 
 ## License
 

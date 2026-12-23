@@ -131,7 +131,7 @@ jobs:
       - name: Blood version matches package.json
         run: blood/check-version.sh
 
-      - name: Embedded views match src/views
+      - name: Embedded views match views/
         run: python3 blood/generate_views.py --check
 
       - name: Fetch pinned deps, check, lint, test and build

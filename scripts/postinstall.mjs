@@ -236,7 +236,7 @@ export async function runPostinstall({
 }
 
 export function isSourceCheckout(root) {
-  return existsSync(join(root, 'src')) || existsSync(join(root, '.git'));
+  return existsSync(join(root, 'blood')) || existsSync(join(root, '.git'));
 }
 
 const entry = process.argv[1];

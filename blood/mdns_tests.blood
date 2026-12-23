@@ -296,29 +296,14 @@ test "publisher answers a unicast query and stops on cancel" {
             assert false
             return
         }
-        let source = std.tasks.CancelSource.new()
         let bound_ok: bool = false
         let sent_ok: bool = false
         let registered: bool = false
         let found: bool = false
         let multi_ok: bool = false
+        let source = std.tasks.CancelSource.new()
         scope {
-        let pub_ch: std.sync.Channel<Publisher> = std.sync.Channel.new(0)
-        let task = move fork { run_publisher_from(pub_ch, source.token()) }
-        let pub_sent: bool = match std.sync.Channel.send(pub_ch, move publisher) {
-            .Ok(()) => true,
-            .Err(.Closed { item }) => {
-                close_publisher(move item)
-                false
-            },
-            .Err(.Full { item }) => {
-                close_publisher(move item)
-                false
-            },
-        }
-        if !pub_sent {
-            assert false
-        }
+        let answering = fork { publisher.answer(source.token()) }
         let client_setup = try {
             Reuse.setup(std.os.BorrowedFd.raw_fd(client.borrow()), std.sys.Ipv4Addr.bits(std.sys.Ipv4Addr.LOCALHOST))?
             true
@@ -481,11 +466,10 @@ test "publisher answers a unicast query and stops on cancel" {
             .None => {},
         }
         source.cancel()
-        let _done: u64 = std.tasks.Task.join_ok(move task)
-        std.sync.Channel.close(pub_ch)
-        std.sync.Channel.close_drain(move pub_ch) { move item => close_publisher(move item) }
+        std.tasks.Task.join_ok(move answering)
         }
         std.tasks.CancelSource.close(move source)
+        publisher.close()
         let _closed = try {
             std.sys.Poll.close(mut poller)?
             true
@@ -534,7 +518,7 @@ test "publish rejects aliases whose instance label exceeds 63 bytes" {
         let result = publish(service_for(long_alias, std.sys.Ipv4Addr.LOCALHOST, 8080))
         let rejected: bool = false
         match result {
-            .Ok(p) => close_publisher(move p),
+            .Ok(p) => p.close(),
             .Err(_) => rejected = true,
         }
         assert rejected

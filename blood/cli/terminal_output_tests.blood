@@ -32,63 +32,55 @@ test "share card lan only" {
     assert card == "\nQR\n\n  report.pdf · 2.4 MB\n\n  http://192.168.1.15/slug\n\n  Scan the code or open the link on a device on the same Wi-Fi.\n  Press q or Ctrl-C to stop sharing.\n"
 }
 
-test "live status without tty writes no escapes" {
-    provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
-        let status = LiveStatus.new(300000000000)
-        status.start()?
-        assert std.sys.Stdio.Capture.stdout_text()? == ""
-        status.log("hello")?
-        assert std.sys.Stdio.Capture.stdout_text()? == "  hello\n"
-        status.stop()?
-        assert std.sys.Stdio.Capture.stdout_text()? == "  hello\n"
-    }
-}
-
-test "live status log clears and redraws countdown" {
-    provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
-        std.sys.Stdio.Capture.set_tty(true)
-        let status = LiveStatus.new(300000000000)
-        status.start()?
-        assert std.sys.Stdio.Capture.stdout_text()? == "\r\x1b[2K  Link expires in 5:00"
-        std.sys.Stdio.Capture.clear_stdout()
-        status.log("hello")?
-        assert std.sys.Stdio.Capture.stdout_text()? == "\r\x1b[2K  hello\n\r\x1b[2K  Link expires in 5:00"
-        std.sys.Stdio.Capture.clear_stdout()
-        status.stop()?
-        assert std.sys.Stdio.Capture.stdout_text()? == "\r\x1b[2K"
-        status.log("after stop")?
-        assert std.sys.Stdio.Capture.stdout_text()? == "\r\x1b[2K\r\x1b[2K  after stop\n"
-    }
-}
-
-test "ticker cancelled during sleep does not redraw" {
-    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
-        std.sys.Stdio.Capture.set_tty(true)
-        let source = std.tasks.CancelSource.new()
-        defer std.tasks.CancelSource.close(move source)
-        scope {
-            let task = fork {
-                tick_until(300000000000, source.token())
-                0u64
-            }
-            let _waited = try {
-                std.tasks.sleep(std.time.millis(10))?
-                0u64
-            } catch {
-                std.tasks.Cancelled { .. } => 1u64
-            }
-            source.cancel()
-            let _joined = std.tasks.Task.join_ok(move task)
+priv fn live_status_output(
+    interactive: bool,
+    first_wait: std.time.Duration,
+    messages: Vec<str>,
+    second_wait: std.time.Duration,
+) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.tasks.Tasks } fails { std.Malformed } {
+    std.sys.Stdio.Capture.set_tty(interactive)
+    let activity = std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    let source = std.tasks.CancelSource.new()
+    scope {
+        let task = fork {
+            run_live_status(activity, std.sys.Clock.now() + 300000000000, source.token())
+            0u64
         }
-        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let _first = try { std.tasks.sleep(first_wait)?; true } catch { std.tasks.Cancelled { .. } => false }
+        activity.with_mutex { mut v => v.append_cloned(messages) }
+        let _second = try { std.tasks.sleep(second_wait)?; true } catch { std.tasks.Cancelled { .. } => false }
+        source.cancel()
+        let _done: u64 = std.tasks.Task.join_ok(move task)
+    }
+    std.tasks.CancelSource.close(move source)
+    std.sync.Shared.release_mutex(move activity)
+    std.sys.Stdio.Capture.stdout_text()?
+}
+
+test "live status without tty prints messages and no escapes" {
+    provide { std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let out = live_status_output(false, std.time.millis(2100), ["hello"], std.time.millis(2100))?
+        assert out == "  hello\n"
     }
 }
 
-test "ticker without tty does nothing" {
-    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
-        let source = std.tasks.CancelSource.new()
-        defer std.tasks.CancelSource.close(move source)
-        tick_until(300000000000, source.token())
-        assert std.sys.Stdio.Capture.stdout_text()? == ""
+test "live status redraws the countdown right after a message" {
+    provide { std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let out = live_status_output(true, std.time.millis(120), ["hello"], std.time.millis(120))?
+        assert out == "\r\x1b[2K  Link expires in 5:00\r\x1b[2K  hello\n\r\x1b[2K  Link expires in 5:00\r\x1b[2K"
+    }
+}
+
+test "live status counts down every second" {
+    provide { std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let out = live_status_output(true, std.time.millis(1100), [], std.time.millis(1000))?
+        assert out == "\r\x1b[2K  Link expires in 5:00\r\x1b[2K  Link expires in 4:59\r\x1b[2K  Link expires in 4:58\r\x1b[2K"
+    }
+}
+
+test "live status prints a last message and leaves no countdown behind" {
+    provide { std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let out = live_status_output(true, std.time.millis(120), ["bye"], std.time.millis(0))?
+        assert out == "\r\x1b[2K  Link expires in 5:00\r\x1b[2K  bye\n"
     }
 }

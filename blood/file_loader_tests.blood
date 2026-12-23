@@ -29,7 +29,7 @@ test "serves a single file from disk without reading it up front" {
         assert content.mime_type == "text/plain;charset=utf-8"
         match content.source {
             .FileNear { path: p } => assert p == path,
-            .BytesNear { bytes: _b } => assert false,
+            .StoredNear => assert false,
             .FolderNear { entries: _entries, modified_at: _modified_at } => assert false,
         }
         tmp_cleanup(path)
@@ -49,9 +49,9 @@ test "streams a directory recursively as a single archive" {
         let (archive_entries, modified_at) = match content.source.clone() {
             .FolderNear { entries, modified_at } => (entries, modified_at),
             .FileNear { path: _p } => fail std.sys.io(.Invalid, root),
-            .BytesNear { bytes: _b } => fail std.sys.io(.Invalid, root),
+            .StoredNear => fail std.sys.io(.Invalid, root),
         }
-        let archive = collect_tar(move archive_entries, modified_at)?
+        let archive = stream_tar(move archive_entries, [], modified_at)?
         assert archive.len() == content.size
         let parsed = parse_tar(archive)?
         assert parsed.len() == 2
@@ -79,9 +79,9 @@ test "includes every file from wide and deep folders and skips symbolic links" {
         let (archive_entries, modified_at) = match content.source.clone() {
             .FolderNear { entries, modified_at } => (entries, modified_at),
             .FileNear { path: _p } => fail std.sys.io(.Invalid, root),
-            .BytesNear { bytes: _b } => fail std.sys.io(.Invalid, root),
+            .StoredNear => fail std.sys.io(.Invalid, root),
         }
-        let archive = collect_tar(move archive_entries, modified_at)?
+        let archive = stream_tar(move archive_entries, [], modified_at)?
         assert archive.len() == content.size
         let parsed = parse_tar(archive)?
         assert parsed.len() == expected.len()

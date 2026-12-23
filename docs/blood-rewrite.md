@@ -1,5 +1,8 @@
 # Blood vs Bun: measurements and recommendation
 
+> Kept as a record. Blood shipped in 1.2.0 and the Bun app was removed later
+> (ADR 0004), so `index.ts` and `src/` below mean the tree at `a3cc922`.
+
 Decision issue husseymarcos/drop#34, final sub-issue of the Blood rewrite spec
 (#17). This doc compares a locally rebuilt Bun-compiled `drop` (release
 workflow flags/target, Bun 1.4.5; the published asset is noted separately)

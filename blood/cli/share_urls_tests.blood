@@ -1,42 +1,25 @@
 namespace drop.cli
 
 test "share urls root address with alias" {
-    let urls = build_share_urls(.Some("john"), "http://192.168.1.1:8080", "/", true)
+    let urls = build_share_urls("192.168.1.1", 8080u16, "/", .Some("john"))
     assert urls.lan_url == "http://192.168.1.1:8080/"
     assert urls.alias_url == .Some("http://john.local:8080/")
 }
 
 test "share urls omit default port" {
-    let urls = build_share_urls(.Some("john"), "http://192.168.1.1:80", "/", true)
+    let urls = build_share_urls("192.168.1.1", 80u16, "/", .Some("john"))
     assert urls.lan_url == "http://192.168.1.1/"
     assert urls.alias_url == .Some("http://john.local/")
 }
 
 test "share urls slug without alias" {
-    let urls = build_share_urls(.None, "http://192.168.1.1:8080", "/swift-wave-402", false)
+    let urls = build_share_urls("192.168.1.1", 8080u16, "/swift-wave-402", .None)
     assert urls.lan_url == "http://192.168.1.1:8080/swift-wave-402"
     assert urls.alias_url == .None
 }
 
 test "share urls slug with alias" {
-    let urls = build_share_urls(.Some("john"), "http://192.168.1.1:8080", "/swift-wave-402", true)
+    let urls = build_share_urls("192.168.1.1", 8080u16, "/swift-wave-402", .Some("john"))
     assert urls.lan_url == "http://192.168.1.1:8080/swift-wave-402"
     assert urls.alias_url == .Some("http://john.local:8080/swift-wave-402")
-}
-
-test "share urls alias suppressed when not included" {
-    let urls = build_share_urls(.Some("john"), "http://192.168.1.1:8080", "/", false)
-    assert urls.lan_url == "http://192.168.1.1:8080/"
-    assert urls.alias_url == .None
-}
-
-test "share urls empty alias omitted" {
-    let urls = build_share_urls(.Some(""), "http://192.168.1.1:8080", "/", true)
-    assert urls.alias_url == .None
-}
-
-test "share urls base with trailing slash" {
-    let urls = build_share_urls(.Some("john"), "http://192.168.1.1:8080/", "/", true)
-    assert urls.lan_url == "http://192.168.1.1:8080/"
-    assert urls.alias_url == .Some("http://john.local:8080/")
 }
