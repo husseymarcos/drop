@@ -63,16 +63,16 @@ test "version flags show version" {
 }
 
 test "lexical errors beat help" {
-    expect_error(parse_args(["-h", "--bogus"]), "Failed to parse arguments: Unknown option '--bogus'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"--bogus\"'")
+    expect_error(parse_args(["-h", "--bogus"]), "Failed to parse arguments: Unknown option '--bogus'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"--bogus\"")
 }
 
 test "unknown options" {
-    expect_error(parse_args(["--ver"]), "Failed to parse arguments: Unknown option '--ver'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"--ver\"'")
-    expect_error(parse_args(["-z"]), "Failed to parse arguments: Unknown option '-z'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"-z\"'")
-    expect_error(parse_args(["-vz"]), "Failed to parse arguments: Unknown option 'z'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"z\"'")
-    expect_error(parse_args(["--bogus=1"]), "Failed to parse arguments: Unknown option '--bogus'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"--bogus\"'")
-    expect_error(parse_args(["-h=true"]), "Failed to parse arguments: Unknown option '='. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"=\"'")
-    expect_error(parse_args(["-😀"]), "Failed to parse arguments: Unknown option '�'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"�\"'")
+    expect_error(parse_args(["--ver"]), "Failed to parse arguments: Unknown option '--ver'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"--ver\"")
+    expect_error(parse_args(["-z"]), "Failed to parse arguments: Unknown option '-z'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"-z\"")
+    expect_error(parse_args(["-vz"]), "Failed to parse arguments: Unknown option 'z'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"z\"")
+    expect_error(parse_args(["--bogus=1"]), "Failed to parse arguments: Unknown option '--bogus'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"--bogus\"")
+    expect_error(parse_args(["-h=true"]), "Failed to parse arguments: Unknown option '='. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"=\"")
+    expect_error(parse_args(["-😀"]), "Failed to parse arguments: Unknown option '�'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"�\"")
 }
 
 test "missing option values" {

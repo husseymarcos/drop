@@ -2,23 +2,508 @@ namespace drop
 
 pub const VERSION: str = "1.1.0"
 
-pub fn wants_version(args: Vec<str>) -> bool {
-    args.contains("--version") || args.contains("-v")
+pub enum StopEvent {
+    Reason(drop.cli.StopReason)
+    Failed(str)
 }
 
-pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
-    if wants_version(std.os.args()) {
-        std.sys.Stdio.write_out("$VERSION\n")?
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.tasks.PoolTasks, ifaddrs.Host, drop.cli.Keyboard.Live, std.sys.FsSys } {
+        run_cli()
     }
-    0
 }
 
-test "version flags" {
-    assert wants_version(["drop", "--version"])
-    assert wants_version(["drop", "-v"])
-    assert wants_version(["drop", "file.txt", "--version"])
-    assert !wants_version(["drop"])
-    assert !wants_version(["drop", "file.txt"])
-    assert !wants_version(["drop", "--vers"])
-    assert !wants_version([])
+priv fn run_cli() -> u8 needs { std.sys.Host, std.sys.FsSys, std.tasks.Tasks, drop.cli.Keyboard, ifaddrs.Host } {
+    let parsed = drop.args_parser.parse_args(std.os.args())
+    let code: u8 = match parsed {
+        drop.args_parser.Parsed.Help => {
+            if write_stdout(drop.help.help_output()) { 0 } else { 1 }
+        },
+        drop.args_parser.Parsed.Version => {
+            if write_stdout(drop.help.version_output()) { 0 } else { 1 }
+        },
+        drop.args_parser.Parsed.Error(message) => report_error(message),
+        drop.args_parser.Parsed.Config(config) => {
+            if config.mode == drop.args_parser.Mode.Receive {
+                report_error(receive_unavailable_message())
+            } else if config.alias is .Some(_) {
+                report_error(alias_unavailable_message())
+            } else {
+                share(config)
+            }
+        },
+    }
+    code
 }
+
+priv fn share(config: drop.args_parser.Config) -> u8 needs { std.sys.Host, std.sys.FsSys, std.tasks.Tasks, drop.cli.Keyboard, ifaddrs.Host } {
+    let raw_path: str = config.file_path.clone() ?? ""
+    let resolved_result: Result<str, str> = try { Result.Ok(resolve_path(raw_path)?) } catch { e => Result.Err(io_message(e)) }
+    let resolved: str = match resolved_result {
+        .Ok(p) => p,
+        .Err(m) => return report_error(m),
+    }
+    let content: DropContent = match load_content(resolved) {
+        .Ok(c) => c,
+        .Err(m) => return report_error(m),
+    }
+    let interfaces = match list_interfaces() {
+        .Ok(xs) => xs,
+        .Err(m) => return report_error(m),
+    }
+    let advertised_host: str = match pick_advertised(interfaces, config.host) {
+        .Ok(h) => h,
+        .Err(m) => return report_error(m),
+    }
+    let ledger_plain = match new_ledger() {
+        .Ok(l) => l,
+        .Err(m) => return report_error(m),
+    }
+    let bound = match bind_for(config.port) {
+        .Ok(b) => b,
+        .Err(m) => return report_error(m),
+    }
+    let span_ns: u64 = duration_ns(config.duration_ms)
+    let duration: std.time.Duration = std.time.nanos(span_ns)
+    let shared = match create_drop(mut ledger_plain, content, duration) {
+        .Ok(d) => d,
+        .Err(m) => {
+            close_bound(move bound)
+            return report_error(m)
+        },
+    }
+    let ledger: std.sync.Shared<std.sync.Mutex<DropLedger>> = std.sync.Shared.new_mutex<DropLedger>(move ledger_plain)
+    let activity: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    let base_url: str = server_url(advertised_host, bound.port)
+    let urls: drop.cli.ShareUrls = drop.cli.build_share_urls(.None, base_url, shared.address.path(), false)
+    let watcher = match open_stop_watcher() {
+        .Ok(w) => w,
+        .Err(m) => {
+            close_bound(move bound)
+            std.sync.Shared.release_mutex(move ledger)
+            std.sync.Shared.release_mutex(move activity)
+            return report_error(m)
+        },
+    }
+    let qr_text: str = match qr_for(urls.lan_url) {
+        .Ok(q) => q,
+        .Err(m) => {
+            close_watcher_quiet(move watcher)
+            close_bound(move bound)
+            std.sync.Shared.release_mutex(move ledger)
+            std.sync.Shared.release_mutex(move activity)
+            return report_error(m)
+        },
+    }
+    let title: str = "${shared.file_name} · ${shared.size_label()}"
+    let card: str = drop.cli.render_share_card(title, urls, qr_text)
+    if !write_stdout("$card\n") {
+        close_watcher_quiet(move watcher)
+        close_bound(move bound)
+        std.sync.Shared.release_mutex(move ledger)
+        std.sync.Shared.release_mutex(move activity)
+        return report_error("Failed to write the share link")
+    }
+    run_share(bound, ledger, activity, duration, span_ns, move watcher)
+}
+
+priv fn run_share(
+    move bound: BoundServer,
+    move ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
+    move activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    duration: std.time.Duration,
+    span_ns: u64,
+    move watcher: std.sys.SignalWatcher,
+) -> u8 needs { std.sys.Host, std.tasks.Tasks, drop.cli.Keyboard } {
+    let expires_mono: u64 = monotonic_deadline(span_ns)
+    let server_cfg: DropServerConfig = server_config(false, wall_expiry(span_ns))
+    let status: drop.cli.LiveStatus = drop.cli.LiveStatus.new(expires_mono)
+    let cancel_source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel_source)
+    let BoundServer { listener, port: bound_port, stop: bound_stop } = bound
+    let outcome: StopEvent = scope {
+        let stop_share: StopSignal = stop_signal_share(bound_stop)
+        let listener_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(0)
+        let serve_task = move fork { serve_entry_from(listener_ch, bound_port, stop_signal_share(bound_stop), ledger.share(), activity.share(), server_cfg) }
+        let ticker_task = fork {
+            drop.cli.tick_until(expires_mono, cancel_source.token())
+            0u64
+        }
+        let drainer_task = fork {
+            drain_until_cancelled(activity.share(), expires_mono, cancel_source.token())
+        }
+        let _listener_sent: bool = match std.sync.Channel.send(listener_ch, move listener) {
+            .Ok(()) => true,
+            .Err(.Closed { item }) => {
+                std.sys.Net.close_quiet(move item)
+                false
+            },
+            .Err(.Full { item }) => {
+                std.sys.Net.close_quiet(move item)
+                false
+            },
+        }
+        let _started = try {
+            status.start()?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        let event: StopEvent = try { .Reason(drop.cli.wait_for_stop_watching(move watcher, duration)?) } catch { e => .Failed(io_message(e)) }
+        let _stopped = try {
+            status.stop()?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        cancel_source.cancel()
+        stop_now(stop_share)
+        let serve_error: Option<str> = std.tasks.Task.join_ok(move serve_task)
+        let _ticker_done: u64 = std.tasks.Task.join_ok(move ticker_task)
+        let _drainer_done: u64 = std.tasks.Task.join_ok(move drainer_task)
+        release_stop_signal(move stop_share)
+        release_stop_signal(move bound_stop)
+        std.sync.Channel.close(listener_ch)
+        std.sync.Channel.close_drain(move listener_ch) { move item => std.sys.Net.close_quiet(move item) }
+        drain_activity(activity, mut status)
+        ledger.with_mutex { mut l => l.clear() }
+        let final_event: StopEvent = match event {
+            .Failed(m) => .Failed(m),
+            .Reason(reason) => match serve_error {
+                .Some(m) => .Failed(m),
+                .None => .Reason(reason),
+            },
+        }
+        final_event
+    }
+    std.sync.Shared.release_mutex(move ledger)
+    std.sync.Shared.release_mutex(move activity)
+    match outcome {
+        .Failed(message) => report_error(message),
+        .Reason(reason) => {
+            if write_stdout("  ${goodbye_for(reason)}\n") { 0 } else { 1 }
+        },
+    }
+}
+
+priv fn open_stop_watcher() -> Result<std.sys.SignalWatcher, str> needs { std.sys.Signals } {
+    try {
+        .Ok(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+    } catch {
+        e => .Err(io_message(e)),
+    }
+}
+
+priv fn close_watcher_quiet(move watcher: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _closed = try {
+        std.sys.SignalWatcher.close(move watcher)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn serve_entry_from(
+    ch: std.sync.Channel<std.os.Fd>,
+    port: u16,
+    move stop: StopSignal,
+    move ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
+    move activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    config: DropServerConfig,
+) -> Option<str> needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.tasks.Tasks, std.sys.Clock } {
+    let fd = try { ch.recv()? } catch { std.sync.ChannelClosed { .. } => {
+        release_stop_signal(move stop)
+        std.sync.Shared.release_mutex(move ledger)
+        std.sync.Shared.release_mutex(move activity)
+        return .Some("server listener closed before start")
+    } }
+    let bound = BoundServer { listener: fd, port: port, stop: stop }
+    serve_entry(move bound, ledger, activity, config)
+}
+
+priv fn serve_entry(
+    move bound: BoundServer,
+    move ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
+    move activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    config: DropServerConfig,
+) -> Option<str> needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.tasks.Tasks, std.sys.Clock } {
+    let failed: Option<str> = try {
+        serve(move bound, ledger, activity, config)?
+        .None
+    } catch {
+        e => .Some(io_message(e))
+    }
+    std.sync.Shared.release_mutex(move ledger)
+    std.sync.Shared.release_mutex(move activity)
+    failed
+}
+
+priv fn drain_until_cancelled(
+    move activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    expires_mono: u64,
+    token: std.tasks.CancelToken,
+) -> u64 needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    defer std.sync.Shared.release_mutex(move activity)
+    let status: drop.cli.LiveStatus = drop.cli.LiveStatus.new(expires_mono)
+    loop {
+        if token.is_cancelled() {
+            return 0
+        }
+        drain_activity(activity, mut status)
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+priv fn drain_activity(
+    activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    mut status: drop.cli.LiveStatus,
+) -> () needs { std.sys.Clock, std.sys.Stdio } {
+    let messages: Vec<str> = activity.with_mutex { mut v => std.mem.take(mut v) }
+    for message in messages {
+        let _logged = try {
+            status.log(message)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+priv fn load_content(path: str) -> Result<DropContent, str> needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        .Ok(load_file(path)?)
+    } catch {
+        std.sys.IoError { kind, path: failed_path } => .Err("Cannot read $path: ${node_io_message(kind, failed_path)}"),
+        tar.Error.Truncated { .. } => .Err("Cannot read $path: truncated tar archive"),
+        tar.Error.Checksum { .. } => .Err("Cannot read $path: tar checksum mismatch"),
+        tar.Error.BadNumber { .. } => .Err("Cannot read $path: invalid tar number"),
+        tar.Error.NumberOverflow { .. } => .Err("Cannot read $path: tar number overflow"),
+        tar.Error.BadMagic { .. } => .Err("Cannot read $path: invalid tar header"),
+        tar.Error.UnsupportedType { .. } => .Err("Cannot read $path: unsupported tar entry type"),
+        tar.Error.EntryOverrun { .. } => .Err("Cannot read $path: tar entry overrun"),
+        tar.Error.EntryUnderrun { .. } => .Err("Cannot read $path: tar entry underrun"),
+        tar.Error.TooLarge { .. } => .Err("Cannot read $path: tar entry too large"),
+        tar.Error.PaxMalformed { .. } => .Err("Cannot read $path: malformed tar pax header"),
+        tar.Error.PathRejected { .. } => .Err("Cannot read $path: tar path rejected"),
+        tar.Error.LinkRejected { .. } => .Err("Cannot read $path: tar link rejected"),
+        tar.Error.WrongState { .. } => .Err("Cannot read $path: invalid tar state"),
+    }
+}
+
+priv fn list_interfaces() -> Result<Vec<ifaddrs.Interface>, str> needs { ifaddrs.Host } {
+    try {
+        .Ok(ifaddrs.list()?)
+    } catch {
+        std.os.Errno { code } => .Err(errno_message(code)),
+    }
+}
+
+priv fn pick_advertised(interfaces: [ifaddrs.Interface], preference: Option<str>) -> Result<str, str> {
+    try {
+        .Ok(pick_lan_address(interfaces, preference)?)
+    } catch {
+        PickError { message } => .Err(message),
+    }
+}
+
+priv fn new_ledger() -> Result<DropLedger, str> needs { std.sys.Random } {
+    try {
+        .Ok(DropLedger.new()?)
+    } catch {
+        e => .Err(io_message(e)),
+    }
+}
+
+priv fn bind_for(port: u64) -> Result<BoundServer, str> needs { std.sys.Net } {
+    try {
+        .Ok(bind_server(port.to_u16())?)
+    } catch {
+        e => .Err(bind_error_message(e)),
+    }
+}
+
+priv fn qr_for(url: str) -> Result<str, str> {
+    try {
+        .Ok(drop.qr.render_qr(url)?)
+    } catch {
+        drop.qr.Error.TooLong { len } => .Err("URL too long for a QR code ($len bytes)"),
+    }
+}
+
+priv fn create_drop(
+    mut ledger: DropLedger,
+    content: DropContent,
+    duration: std.time.Duration,
+) -> Result<Drop, str> needs { std.sys.Clock, std.sys.Random } {
+    try {
+        .Ok(ledger.create(content, duration, .None)?)
+    } catch {
+        CreateError.SlugExhausted => .Err("Could not find a free slug after 100 attempts"),
+        std.os.Errno { code } => .Err(errno_message(code)),
+    }
+}
+
+priv fn resolve_path(path: str) -> str needs { std.sys.FsSys } fails { std.sys.IoError } {
+    if path.starts_with("/") {
+        normalize_path(path)
+    } else {
+        normalize_path(std.path.join(std.sys.cwd()?, path))
+    }
+}
+
+priv fn normalize_path(path: str) -> str {
+    let segments: Vec<str> = []
+    for segment in path.split("/") {
+        if segment.is_empty() || segment == "." {
+        } else if segment == ".." {
+            if segments.len() > 0 {
+                let _removed = std.Vec.remove(mut segments, segments.len() - 1) ?? ""
+            }
+        } else {
+            segments.push(segment.clone())
+        }
+    }
+    if segments.is_empty() {
+        return "/"
+    }
+    let out: str = ""
+    for segment in segments {
+        out.push("/")
+        out.push(segment)
+    }
+    out
+}
+
+priv fn duration_ns(duration_ms: f64) -> u64 {
+    if duration_ms.is_nan() || duration_ms <= 0.0 {
+        0
+    } else {
+        (duration_ms * 1000000.0).to_u64()
+    }
+}
+
+priv fn monotonic_deadline(span_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    if span_ns > std.u64.MAX - now {
+        std.u64.MAX
+    } else {
+        now + span_ns
+    }
+}
+
+priv fn wall_expiry(span_ns: u64) -> std.time.Timestamp needs { std.sys.Clock } {
+    try {
+        std.time.add(std.sys.Clock.wall(), std.time.nanos(span_ns))?
+    } catch {
+        std.Overflow { .. } => std.time.Timestamp { ns: std.i64.MAX },
+    }
+}
+
+priv fn goodbye_for(reason: drop.cli.StopReason) -> str {
+    match reason {
+        .Expired => "Time is up. The link no longer works.",
+        .Interrupted => "Stopped. The link no longer works.",
+        .Quit => "Stopped. The link no longer works.",
+    }
+}
+
+priv fn receive_unavailable_message() -> str {
+    "drop receive is not available in the Blood build yet"
+}
+
+priv fn alias_unavailable_message() -> str {
+    "--alias is not available in the Blood build yet"
+}
+
+priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn report_error(message: str) -> u8 needs { std.sys.Stdio } {
+    let _written = try {
+        std.sys.Stdio.write_err_bytes(drop.help.error_output(message))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    1
+}
+
+priv fn io_message(e: std.sys.IoError) -> str {
+    let std.sys.IoError { kind, path } = e
+    node_io_message(kind, path)
+}
+
+priv fn node_io_message(kind: std.sys.IoKind, path: str) -> str {
+    match kind {
+        .NotFound => "ENOENT: no such file or directory, stat '$path'",
+        .Denied => "EACCES: permission denied, stat '$path'",
+        .NotDir => "ENOTDIR: not a directory, stat '$path'",
+        .IsDir => "EISDIR: illegal operation on a directory, stat '$path'",
+        .Invalid => "EINVAL: invalid argument, stat '$path'",
+        .Exists => "EEXIST: file already exists, stat '$path'",
+        .BrokenPipe => "EPIPE: broken pipe, stat '$path'",
+        .Other { code } => other_io_message(code, path),
+        _ => "EIO: i/o error, stat '$path'",
+    }
+}
+
+priv fn other_io_message(code: i32, path: str) -> str {
+    match code {
+        2 => "ENOENT: no such file or directory, stat '$path'",
+        13 => "EACCES: permission denied, stat '$path'",
+        20 => "ENOTDIR: not a directory, stat '$path'",
+        21 => "EISDIR: illegal operation on a directory, stat '$path'",
+        22 => "EINVAL: invalid argument, stat '$path'",
+        36 => "ENAMETOOLONG: file name too long, stat '$path'",
+        40 => "ELOOP: too many symbolic links encountered, stat '$path'",
+        _ => "EIO: i/o error ($code), stat '$path'",
+    }
+}
+
+priv fn errno_message(code: i32) -> str {
+    match code {
+        2 => "ENOENT: no such file or directory",
+        4 => "EINTR: interrupted system call",
+        5 => "EIO: i/o error",
+        13 => "EACCES: permission denied",
+        _ => "system error $code",
+    }
+}
+
+test "goodbye messages match the reference" {
+    assert goodbye_for(drop.cli.StopReason.Expired) == "Time is up. The link no longer works."
+    assert goodbye_for(drop.cli.StopReason.Interrupted) == "Stopped. The link no longer works."
+    assert goodbye_for(drop.cli.StopReason.Quit) == "Stopped. The link no longer works."
+}
+
+test "unavailable messages name the Blood build" {
+    assert receive_unavailable_message() == "drop receive is not available in the Blood build yet"
+    assert alias_unavailable_message() == "--alias is not available in the Blood build yet"
+}
+
+test "node io messages match stat errors" {
+    assert node_io_message(.NotFound, "/nope") == "ENOENT: no such file or directory, stat '/nope'"
+    assert node_io_message(.Denied, "/nope") == "EACCES: permission denied, stat '/nope'"
+    assert node_io_message(.NotDir, "/nope") == "ENOTDIR: not a directory, stat '/nope'"
+    assert node_io_message(.Other { code: 36 }, "/nope") == "ENAMETOOLONG: file name too long, stat '/nope'"
+}
+
+test "normalize path resolves dot segments" {
+    assert normalize_path("/a/./b/../c//") == "/a/c"
+    assert normalize_path("/") == "/"
+    assert normalize_path("/a/../../b") == "/b"
+    assert normalize_path("/a/b/") == "/a/b"
+}
+
+test "duration converts to nanoseconds" {
+    assert duration_ns(1500.0) == 1500000000
+    assert duration_ns(0.5) == 500000
+    assert duration_ns(300000.0) == 300000000000
+}
+
+test "missing file message wraps the stat error" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test } {
+        let result = load_content("/definitely-missing-drop-file-31.txt")
+        let message: str = match result {
+            .Ok(_) => "",
+            .Err(m) => m,
+        }
+        assert message == "Cannot read /definitely-missing-drop-file-31.txt: ENOENT: no such file or directory, stat '/definitely-missing-drop-file-31.txt'"
+    }
+}
+
+

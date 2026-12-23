@@ -37,7 +37,7 @@ priv struct Raw {
 
 /// Parses arguments (without the program name) into a `Parsed`.
 /// Never prints, exits, or fails: every input yields a `Parsed`.
-priv fn parse_args(args: Vec<str>) -> Parsed {
+pub fn parse_args(args: Vec<str>) -> Parsed {
     match scan(args) {
         .Ok(raw) => {
             if raw.help {
@@ -277,7 +277,7 @@ priv fn bool_value_error(name: str) -> str {
 }
 
 priv fn unknown_option(shown: str) -> str {
-    "Unknown option '$shown'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"$shown\"'"
+    "Unknown option '$shown'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"$shown\""
 }
 
 priv fn long_of_short(c: u32) -> str {

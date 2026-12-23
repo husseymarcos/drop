@@ -30,16 +30,16 @@ Examples:
 "
 
 /// Text to write to standard output for `Parsed.Help`, exit code 0.
-priv fn help_output() -> str {
+pub fn help_output() -> str {
     "${TEXT}\n"
 }
 
 /// Text to write to standard output for `Parsed.Version`, exit code 0.
-priv fn version_output() -> str {
+pub fn version_output() -> str {
     "${drop.VERSION}\n"
 }
 
 /// Text to write to standard error for `Parsed.Error(message)`, exit code 1.
-priv fn error_output(message: str) -> str {
+pub fn error_output(message: str) -> str {
     "$message\n\nRun with -h or --help for usage information.\n"
 }
