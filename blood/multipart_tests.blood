@@ -1,0 +1,540 @@
+namespace drop.multipart
+
+priv fn chromium_single() -> (str, Vec<u8>) {
+    (
+        "multipart/form-data; boundary=----WebKitFormBoundaryisTpEeY1Ms3Tf6Fy",
+        std.bytes.of_str("------WebKitFormBoundaryisTpEeY1Ms3Tf6Fy\r\nContent-Disposition: form-data; name=\"file\"; filename=\"note.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n------WebKitFormBoundaryisTpEeY1Ms3Tf6Fy--\r\n"),
+    )
+}
+
+priv fn chromium_folder() -> (str, Vec<u8>) {
+    (
+        "multipart/form-data; boundary=----WebKitFormBoundary6xm2poe4qL2C7trB",
+        std.bytes.of_str("------WebKitFormBoundary6xm2poe4qL2C7trB\r\nContent-Disposition: form-data; name=\"file\"; filename=\"pkg/a.txt\"\r\nContent-Type: application/octet-stream\r\n\r\na\r\n------WebKitFormBoundary6xm2poe4qL2C7trB\r\nContent-Disposition: form-data; name=\"file\"; filename=\"pkg/b.txt\"\r\nContent-Type: application/octet-stream\r\n\r\nb\r\n------WebKitFormBoundary6xm2poe4qL2C7trB\r\nContent-Disposition: form-data; name=\"directoryName\"\r\n\r\npkg\r\n------WebKitFormBoundary6xm2poe4qL2C7trB--\r\n"),
+    )
+}
+
+priv fn chromium_utf8() -> (str, Vec<u8>) {
+    (
+        "multipart/form-data; boundary=----WebKitFormBoundaryv2khR9Ddl4p0ivu9",
+        std.bytes.of_str("------WebKitFormBoundaryv2khR9Ddl4p0ivu9\r\nContent-Disposition: form-data; name=\"file\"; filename=\"café-日本.txt\"\r\nContent-Type: text/plain\r\n\r\nx\r\n------WebKitFormBoundaryv2khR9Ddl4p0ivu9--\r\n"),
+    )
+}
+
+priv fn chromium_escapes() -> (str, Vec<u8>) {
+    (
+        "multipart/form-data; boundary=----WebKitFormBoundaryvBRjiVAPMCKRYm9r",
+        std.bytes.of_str("------WebKitFormBoundaryvBRjiVAPMCKRYm9r\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a%22b%0Ac%0Dd.txt\"\r\nContent-Type: text/plain\r\n\r\nx\r\n------WebKitFormBoundaryvBRjiVAPMCKRYm9r--\r\n"),
+    )
+}
+
+priv fn chromium_empty() -> (str, Vec<u8>) {
+    (
+        "multipart/form-data; boundary=----WebKitFormBoundaryGzUSkGpyPvaD2YVb",
+        std.bytes.of_str("------WebKitFormBoundaryGzUSkGpyPvaD2YVb\r\nContent-Disposition: form-data; name=\"file\"; filename=\"empty.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n\r\n------WebKitFormBoundaryGzUSkGpyPvaD2YVb--\r\n"),
+    )
+}
+
+test "chromium single file" {
+    let (ct, body) = chromium_single()
+    let parts = parse_parts(ct, body, Limits.default())?
+    assert parts.len() == 1
+    assert parts[0].name == "file"
+    assert parts[0].filename == .Some("note.txt")
+    assert parts[0].content_type == "text/plain"
+    assert parts[0].body == std.bytes.of_str("hello")
+}
+
+test "chromium folder upload" {
+    let (ct, body) = chromium_folder()
+    let parts = parse_parts(ct, body, Limits.default())?
+    assert parts.len() == 3
+    assert parts[0].filename == .Some("pkg/a.txt")
+    assert parts[0].content_type == "application/octet-stream"
+    assert parts[0].body == std.bytes.of_str("a")
+    assert parts[1].filename == .Some("pkg/b.txt")
+    assert parts[1].body == std.bytes.of_str("b")
+    assert parts[2].name == "directoryName"
+    assert parts[2].filename == .None
+    assert parts[2].content_type == ""
+    assert parts[2].body == std.bytes.of_str("pkg")
+}
+
+test "chromium utf8 filename" {
+    let (ct, body) = chromium_utf8()
+    let parts = parse_parts(ct, body, Limits.default())?
+    assert parts.len() == 1
+    assert parts[0].filename == .Some("café-日本.txt")
+}
+
+test "chromium percent escapes in filename" {
+    let (ct, body) = chromium_escapes()
+    let parts = parse_parts(ct, body, Limits.default())?
+    assert parts.len() == 1
+    assert parts[0].filename == .Some("a\"b\nc\rd.txt")
+}
+
+test "chromium empty file" {
+    let (ct, body) = chromium_empty()
+    let parts = parse_parts(ct, body, Limits.default())?
+    assert parts.len() == 1
+    assert parts[0].filename == .Some("empty.bin")
+    assert parts[0].body.is_empty()
+}
+
+priv fn err_kind(r: Result<Vec<Part>, MultipartError>) -> str {
+    match r {
+        .Ok(_) => "ok",
+        .Err(.Malformed) => "malformed",
+        .Err(.TooLarge) => "too-large",
+    }
+}
+
+priv fn kind_of(ct: str, body: str, limits: Limits) -> str {
+    err_kind(try { parse_parts(ct, std.bytes.of_str(body), limits)? })
+}
+
+test "quoted boundary among params with spaces and case" {
+    let body = "--a+b/c=d\r\nContent-Disposition: form-data; name=\"file\"; filename=\"x.bin\"\r\nContent-Type: application/octet-stream\r\n\r\ndata\r\n--a+b/c=d--\r\n"
+    let parts = parse_parts("Multipart/Form-Data; charset=utf-8; BOUNDARY = \"a+b/c=d\"", std.bytes.of_str(body), Limits.default())?
+    assert parts.len() == 1
+    assert parts[0].filename == .Some("x.bin")
+    assert parts[0].body == std.bytes.of_str("data")
+}
+
+test "quoted boundary containing a space" {
+    let body = "--a b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nv\r\n--a b--\r\n"
+    let parts = parse_parts("multipart/form-data; boundary=\"a b\"", std.bytes.of_str(body), Limits.default())?
+    assert parts.len() == 1
+    assert parts[0].body == std.bytes.of_str("v")
+}
+
+test "preamble and epilogue are ignored" {
+    let body = "preamble junk\r\n--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"x.txt\"\r\n\r\nx\r\n--b--\r\nepilogue here"
+    let parts = parse_parts("multipart/form-data; boundary=b", std.bytes.of_str(body), Limits.default())?
+    assert parts.len() == 1
+    assert parts[0].body == std.bytes.of_str("x")
+}
+
+test "zero parts when body closes immediately" {
+    assert parse_parts("multipart/form-data; boundary=b", std.bytes.of_str("--b--\r\n"), Limits.default())?.is_empty()
+    assert parse_parts("multipart/form-data; boundary=b", std.bytes.of_str("--b--"), Limits.default())?.is_empty()
+}
+
+test "delimiter-like junk at start then real delimiter" {
+    let body = "--bx\r\n--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nv\r\n--b--\r\n"
+    let parts = parse_parts("multipart/form-data; boundary=b", std.bytes.of_str(body), Limits.default())?
+    assert parts.len() == 1
+    assert parts[0].body == std.bytes.of_str("v")
+}
+
+test "near-delimiters inside file body are preserved" {
+    let inner = "pre\r\n--bX mid\r\n--b--x post"
+    let body = "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"x.bin\"\r\n\r\n$inner\r\n--b--\r\n"
+    let parts = parse_parts("multipart/form-data; boundary=b", std.bytes.of_str(body), Limits.default())?
+    assert parts.len() == 1
+    assert parts[0].body == std.bytes.of_str(inner)
+}
+
+test "empty filename stays Some empty" {
+    let body = "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\"\r\n\r\nx\r\n--b--\r\n"
+    let parts = parse_parts("multipart/form-data; boundary=b", std.bytes.of_str(body), Limits.default())?
+    assert parts[0].filename == .Some("")
+}
+
+test "unquoted token params and swapped param order" {
+    let body = "--b\r\nContent-Disposition: form-data; filename=tok.txt; name=file\r\n\r\nx\r\n--b--\r\n"
+    let parts = parse_parts("multipart/form-data; boundary=b", std.bytes.of_str(body), Limits.default())?
+    assert parts[0].name == "file"
+    assert parts[0].filename == .Some("tok.txt")
+}
+
+test "chromium literal backslashes in filename stay literal" {
+    let body = "------WebKitFormBoundarytSAVbl8BNVddwUyb\r\nContent-Disposition: form-data; name=\"file\"; filename=\"dir\\file.txt\"\r\nContent-Type: text/plain\r\n\r\nx\r\n------WebKitFormBoundarytSAVbl8BNVddwUyb--\r\n"
+    let parts = parse_parts("multipart/form-data; boundary=----WebKitFormBoundarytSAVbl8BNVddwUyb", std.bytes.of_str(body), Limits.default())?
+    assert parts[0].filename == .Some("dir\\file.txt")
+    let body2 = "------WebKitFormBoundaryyZ97gbN55UWraw6m\r\nContent-Disposition: form-data; name=\"file\"; filename=\"trailing\\\"\r\nContent-Type: text/plain\r\n\r\nx\r\n------WebKitFormBoundaryyZ97gbN55UWraw6m--\r\n"
+    let parts2 = parse_parts("multipart/form-data; boundary=----WebKitFormBoundaryyZ97gbN55UWraw6m", std.bytes.of_str(body2), Limits.default())?
+    assert parts2[0].filename == .Some("trailing\\")
+}
+
+test "header names case-insensitive extras ignored ctype kept whole" {
+    let body = "--b\r\ncontent-disposition: form-data; filename=\"x.bin\"; name=\"file\"\r\nX-Extra: whatever\r\nCONTENT-TYPE:  application/x-bin; charset=utf-8 \r\n\r\nx\r\n--b--\r\n"
+    let parts = parse_parts("multipart/form-data; boundary=b", std.bytes.of_str(body), Limits.default())?
+    assert parts[0].name == "file"
+    assert parts[0].content_type == "application/x-bin; charset=utf-8"
+}
+
+test "transport padding after delimiters" {
+    let body = "--b \t\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nv\r\n--b-- \r\n"
+    let parts = parse_parts("multipart/form-data; boundary=b", std.bytes.of_str(body), Limits.default())?
+    assert parts.len() == 1
+    assert parts[0].body == std.bytes.of_str("v")
+}
+
+test "malformed content types" {
+    let lim = Limits.default()
+    assert kind_of("text/plain; boundary=b", "--b--\r\n", lim) == "malformed"
+    assert kind_of("multipart/form-data", "--b--\r\n", lim) == "malformed"
+    assert kind_of("multipart/form-data; boundary=", "--b--\r\n", lim) == "malformed"
+    assert kind_of("multipart/form-data; boundary=bo*und", "--b--\r\n", lim) == "malformed"
+    assert kind_of("multipart/form-data; boundary=\"ab \"", "--b--\r\n", lim) == "malformed"
+    assert kind_of("multipart/form-data; boundary=\"abc", "--b--\r\n", lim) == "malformed"
+    let long_ct = "multipart/form-data; boundary=${std.text.repeat("a", 71)}"
+    assert kind_of(long_ct, "--b--\r\n", lim) == "malformed"
+    let max_ct = "multipart/form-data; boundary=${std.text.repeat("a", 70)}"
+    let max_body = "--${std.text.repeat("a", 70)}--\r\n"
+    assert kind_of(max_ct, max_body, lim) == "ok"
+}
+
+test "malformed bodies" {
+    let lim = Limits.default()
+    let ct = "multipart/form-data; boundary=b"
+    assert kind_of(ct, "", lim) == "malformed"
+    assert kind_of(ct, "--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nx\r\n", lim) == "malformed"
+    assert kind_of(ct, "--b\r\nContent-Disposition form-data; name=\"f\"\r\n\r\nx\r\n--b--\r\n", lim) == "malformed"
+    assert kind_of(ct, "--b\r\nContent-Disposition: form-data; name=\"f\"\r\n folded\r\n\r\nx\r\n--b--\r\n", lim) == "malformed"
+    assert kind_of(ct, "--b\r\nContent-Disposition: form-data; filename=\"x\"\r\n\r\nx\r\n--b--\r\n", lim) == "malformed"
+    assert kind_of(ct, "--b\r\nContent-Disposition: attachment; name=\"f\"\r\n\r\nx\r\n--b--\r\n", lim) == "malformed"
+    assert kind_of(ct, "--b\nContent-Disposition: form-data; name=\"f\"\n\nx\n--b--\n", lim) == "malformed"
+    assert kind_of(ct, "--b\r\nContent-Disposition: form-data; name=\"f\"\r\n", lim) == "malformed"
+}
+
+test "limits are too-large not malformed" {
+    let (ct, body) = chromium_single()
+    let tiny_total = Limits { max_total_bytes: 10, max_parts: 100, max_header_bytes: 16384 }
+    assert err_kind(try { parse_parts(ct, body, tiny_total)? }) == "too-large"
+    assert kind_of("text/plain; boundary=b", "--b--\r\n", tiny_total) == "malformed"
+    let (fct, fbody) = chromium_folder()
+    let two_parts = Limits { max_total_bytes: 1073741824, max_parts: 2, max_header_bytes: 16384 }
+    assert err_kind(try { parse_parts(fct, fbody, two_parts)? }) == "too-large"
+    let three_parts = Limits { max_total_bytes: 1073741824, max_parts: 3, max_header_bytes: 16384 }
+    assert err_kind(try { parse_parts(fct, fbody, three_parts)? }) == "ok"
+    let no_parts = Limits { max_total_bytes: 1073741824, max_parts: 0, max_header_bytes: 16384 }
+    assert kind_of("multipart/form-data; boundary=b", "--b--\r\n", no_parts) == "ok"
+    assert kind_of("multipart/form-data; boundary=b", "--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nx\r\n--b--\r\n", no_parts) == "too-large"
+}
+
+test "header size limit boundary" {
+    let (ct, body) = chromium_single()
+    let headers = "Content-Disposition: form-data; name=\"file\"; filename=\"note.txt\"\r\nContent-Type: text/plain\r\n\r\n"
+    let exact = Limits { max_total_bytes: 1073741824, max_parts: 100, max_header_bytes: headers.len() }
+    assert err_kind(try { parse_parts(ct, body, exact)? }) == "ok"
+    let under = Limits { max_total_bytes: 1073741824, max_parts: 100, max_header_bytes: headers.len() - 1 }
+    assert err_kind(try { parse_parts(ct, body, under)? }) == "too-large"
+}
+
+test "total limit counts epilogue bytes" {
+    let (ct, body) = chromium_single()
+    let with_epi = std.bytes.Bytes.new()
+    with_epi.push_bytes(body)
+    with_epi.push_str("epilogue")
+    let lim = Limits { max_total_bytes: body.len() + 2, max_parts: 100, max_header_bytes: 16384 }
+    assert err_kind(try { parse_parts(ct, body, lim)? }) == "ok"
+    assert err_kind(try { parse_parts(ct, with_epi.view_of(), lim)? }) == "too-large"
+}
+
+priv fn two_feed_kind(ct: str, body: Vec<u8>, limits: Limits, at: u64) -> str {
+    let r = try {
+        let p = Parser.new(ct, limits)?
+        let first = p.feed(body[0..at])?
+        let second = p.feed(body[at..body.len()])?
+        let rest = p.finish()?
+        let all = first
+        for part in move second {
+            all.push(part)
+        }
+        for part in move rest {
+            all.push(part)
+        }
+        all
+    }
+    err_kind(r)
+}
+
+test "total limit accumulates across chunks" {
+    let (ct, body) = chromium_single()
+    let lim = Limits { max_total_bytes: 100, max_parts: 100, max_header_bytes: 16384 }
+    assert two_feed_kind(ct, body, lim, 50) == "too-large"
+    assert two_feed_kind(ct, body, Limits.default(), 50) == "ok"
+}
+
+priv fn append_all(mut out: Vec<Part>, move xs: Vec<Part>) {
+    for part in move xs {
+        out.push(part)
+    }
+}
+
+priv fn feed_in_chunks(ct: str, body: [u8], chunk_size: u64) -> Vec<Part> fails { MultipartError } {
+    let step = if chunk_size == 0 { 1 } else { chunk_size }
+    let p = Parser.new(ct, Limits.default())?
+    let out: Vec<Part> = []
+    let pos: u64 = 0
+    while pos < body.len() {
+        let end = if pos + step > body.len() { body.len() } else { pos + step }
+        append_all(mut out, move p.feed(body[pos..end])?)
+        pos = end
+    }
+    append_all(mut out, move p.finish()?)
+    out
+}
+
+priv fn all_two_splits_match(ct: str, body: [u8], want: Vec<Part>) -> bool fails { MultipartError } {
+    let at: u64 = 0
+    while at <= body.len() {
+        let p = Parser.new(ct, Limits.default())?
+        let got: Vec<Part> = []
+        append_all(mut got, move p.feed(body[0..at])?)
+        append_all(mut got, move p.feed(body[at..body.len()])?)
+        append_all(mut got, move p.finish()?)
+        if got != want {
+            return false
+        }
+        at += 1
+    }
+    true
+}
+
+test "byte-by-byte delivery matches whole parse" {
+    let (ct, body) = chromium_folder()
+    let want = parse_parts(ct, body, Limits.default())?
+    assert feed_in_chunks(ct, body, 1)? == want
+    let (sct, sbody) = chromium_single()
+    let swant = parse_parts(sct, sbody, Limits.default())?
+    assert feed_in_chunks(sct, sbody, 1)? == swant
+}
+
+test "every two-chunk split matches whole parse" {
+    let (ct, body) = chromium_single()
+    let want = parse_parts(ct, body, Limits.default())?
+    assert all_two_splits_match(ct, body, want)?
+    let (fct, fbody) = chromium_folder()
+    let fwant = parse_parts(fct, fbody, Limits.default())?
+    assert all_two_splits_match(fct, fbody, fwant)?
+    let (ect, ebody) = chromium_empty()
+    let ewant = parse_parts(ect, ebody, Limits.default())?
+    assert all_two_splits_match(ect, ebody, ewant)?
+    let (uct, ubody) = chromium_utf8()
+    let uwant = parse_parts(uct, ubody, Limits.default())?
+    assert all_two_splits_match(uct, ubody, uwant)?
+    let (qct, qbody) = chromium_escapes()
+    let qwant = parse_parts(qct, qbody, Limits.default())?
+    assert all_two_splits_match(qct, qbody, qwant)?
+}
+
+@overflow(wrap)
+priv fn rnd_next(s: u64) -> u64 {
+    let x = s
+    x ^= x >> 12
+    x ^= x << 25
+    x ^= x >> 27
+    x * 2685821657736338717
+}
+
+priv fn draw_below(s: u64, bound: u64) -> (u64, u64) {
+    let a = rnd_next(s)
+    (a % bound, rnd_next(a))
+}
+
+priv fn fresh_state(seed: u64) -> u64 {
+    let s = rnd_next(seed ^ 2685821657736338717)
+    if s == 0 { 1442695040888963407 } else { s }
+}
+
+priv fn random_splits_match(ct: str, body: [u8], want: Vec<Part>, seed: u64, trials: u64) -> bool fails { MultipartError } {
+    let state = fresh_state(seed)
+    let t: u64 = 0
+    while t < trials {
+        let p = Parser.new(ct, Limits.default())?
+        let got: Vec<Part> = []
+        let pos: u64 = 0
+        while pos < body.len() {
+            let d = draw_below(state, 23)
+            state = d.1
+            let size = d.0 + 1
+            let end = if pos + size > body.len() { body.len() } else { pos + size }
+            append_all(mut got, move p.feed(body[pos..end])?)
+            pos = end
+        }
+        append_all(mut got, move p.finish()?)
+        if got != want {
+            return false
+        }
+        t += 1
+    }
+    true
+}
+
+test "property random chunk splits give identical parts" (seed: u64) {
+    let (ct, body) = chromium_folder()
+    let want = parse_parts(ct, body, Limits.default())?
+    assert random_splits_match(ct, body, want, seed, 120)?
+    let (sct, sbody) = chromium_single()
+    let swant = parse_parts(sct, sbody, Limits.default())?
+    assert random_splits_match(sct, sbody, swant, seed, 120)?
+}
+
+priv fn fuzz_content_type(pick: u64) -> str {
+    match pick {
+        0 => "multipart/form-data; boundary=----WebKitFormBoundary6xm2poe4qL2C7trB",
+        1 => "multipart/form-data; boundary=b",
+        2 => "multipart/form-data; boundary=\"a b\"",
+        _ => "text/plain",
+    }
+}
+
+priv fn fuzz_body(mut state: u64, mode: u64, valid: Vec<u8>) -> (std.bytes.Bytes, u64) {
+    if mode == 0 {
+        let d = draw_below(state, 700)
+        state = d.1
+        let n = d.0
+        let b = std.bytes.Bytes.new()
+        let i: u64 = 0
+        while i < n {
+            let r = draw_below(state, 256)
+            state = r.1
+            b.push_byte(r.0.to_u8())
+            i += 1
+        }
+        return (b, state)
+    }
+    if mode == 1 {
+        let alphabet: [u8; 21] = [97, 98, 45, 13, 10, 88, 89, 90, 48, 49, 57, 32, 59, 34, 61, 103, 99, 58, 95, 47, 9]
+        let d = draw_below(state, 400)
+        state = d.1
+        let n = d.0
+        let b = std.bytes.Bytes.new()
+        let i: u64 = 0
+        while i < n {
+            let r = draw_below(state, 21)
+            state = r.1
+            b.push_byte(alphabet[r.0])
+            i += 1
+        }
+        return (b, state)
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(valid)
+    let blen = b.len()
+    let d = draw_below(state, 4)
+    state = d.1
+    if d.0 == 0 {
+        let t = draw_below(state, blen + 1)
+        state = t.1
+        b.truncate(t.0)
+        return (b, state)
+    }
+    let flips = draw_below(state, 8)
+    state = flips.1
+    let f: u64 = flips.0 + 1
+    while f > 0 {
+        let pos = draw_below(state, blen)
+        state = pos.1
+        let val = draw_below(state, 256)
+        state = val.1
+        b.set(pos.0, val.0.to_u8())
+        f -= 1
+    }
+    (b, state)
+}
+
+priv fn fuzz_rounds(seed: u64, iterations: u64) -> (u64, u64) {
+    let valid_body = chromium_folder().1
+    let state = fresh_state(seed)
+    let ok_count: u64 = 0
+    let err_count: u64 = 0
+    let it: u64 = 0
+    while it < iterations {
+        let mode = draw_below(state, 3)
+        state = mode.1
+        let built = fuzz_body(mut state, mode.0, valid_body)
+        state = built.1
+        let ct_pick = draw_below(state, 4)
+        state = ct_pick.1
+        let ct = fuzz_content_type(ct_pick.0)
+        let r = try { parse_parts(ct, built.0.view_of(), Limits.default())? }
+        if err_kind(r) == "ok" {
+            ok_count += 1
+        } else {
+            err_count += 1
+        }
+        it += 1
+    }
+    (ok_count, err_count)
+}
+
+test "fuzz random bytes never crash" (seed: u64) {
+    let counts = fuzz_rounds(seed, 1500)
+    assert counts.0 + counts.1 == 1500
+}
+
+test "large single-chunk upload parses identically chunked" {
+    let payload = std.text.repeat("abcd", 70000)
+    let body = std.bytes.Bytes.new()
+    body.push_str("--BB\r\nContent-Disposition: form-data; name=\"file\"; filename=\"big.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+    body.push_str(payload)
+    body.push_str("\r\n--BB--\r\n")
+    let ct = "multipart/form-data; boundary=BB"
+    let whole = parse_parts(ct, body.view_of(), Limits.default())?
+    assert whole.len() == 1
+    assert whole[0].body.len() == 280000
+    assert whole[0].body == std.bytes.of_str(payload)
+    assert feed_in_chunks(ct, body.view_of(), 65536)? == whole
+}
+
+test "many parts in one chunk" {
+    let body = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < 50 {
+        body.push_str("--BB\r\nContent-Disposition: form-data; name=\"f$i\"; filename=\"n$i.txt\"\r\n\r\nv$i\r\n")
+        i += 1
+    }
+    body.push_str("--BB--\r\n")
+    let parts = parse_parts("multipart/form-data; boundary=BB", body.view_of(), Limits.default())?
+    assert parts.len() == 50
+    assert parts[0].name == "f0"
+    assert parts[0].body == std.bytes.of_str("v0")
+    assert parts[49].filename == .Some("n49.txt")
+    assert parts[49].body == std.bytes.of_str("v49")
+}
+
+
+test "preamble splits around opening delimiter" {
+    let body = "preamble junk\r\n--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nv\r\n--b--\r\n"
+    let parts = parse_parts("multipart/form-data; boundary=b", std.bytes.of_str(body), Limits.default())?
+    assert parts.len() == 1
+    assert all_two_splits_match("multipart/form-data; boundary=b", std.bytes.of_str(body), parts)?
+}
+
+test "split preamble across three feeds keeps newest bytes" {
+    let p = Parser.new("multipart/form-data; boundary=b", Limits.default())?
+    let got: Vec<Part> = []
+    append_all(mut got, move p.feed(std.bytes.of_str("hello"))?)
+    append_all(mut got, move p.feed(std.bytes.of_str("\r\n--"))?)
+    append_all(mut got, move p.feed(std.bytes.of_str("b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nv\r\n--b--\r\n"))?)
+    append_all(mut got, move p.finish()?)
+    assert got.len() == 1
+    assert got[0].body == std.bytes.of_str("v")
+}
+
+test "long transport padding across feeds" {
+    let pads = std.text.repeat(" ", 5000)
+    let p = Parser.new("multipart/form-data; boundary=b", Limits.default())?
+    let got: Vec<Part> = []
+    append_all(mut got, move p.feed(std.bytes.of_str("--b"))?)
+    append_all(mut got, move p.feed(std.bytes.of_str(pads))?)
+    append_all(mut got, move p.feed(std.bytes.of_str("\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nv\r\n--b--"))?)
+    append_all(mut got, move p.feed(std.bytes.of_str(pads))?)
+    append_all(mut got, move p.feed(std.bytes.of_str("\r\n"))?)
+    append_all(mut got, move p.finish()?)
+    assert got.len() == 1
+    assert got[0].body == std.bytes.of_str("v")
+    let q = Parser.new("multipart/form-data; boundary=b", Limits.default())?
+    let got2: Vec<Part> = []
+    append_all(mut got2, move q.feed(std.bytes.of_str("--b"))?)
+    append_all(mut got2, move q.feed(std.bytes.of_str(std.text.repeat(" ", 5000)))?)
+    append_all(mut got2, move q.feed(std.bytes.of_str("X\r\n--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nv\r\n--b--\r\n"))?)
+    append_all(mut got2, move q.finish()?)
+    assert got2.len() == 1
+    assert got2[0].body == std.bytes.of_str("v")
+}
