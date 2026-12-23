@@ -1,0 +1,219 @@
+namespace drop
+
+priv fn text_content(file_name: str, byte: u8) -> DropContent {
+    DropContent {
+        file_name: file_name.clone(),
+        mime_type: "text/plain",
+        size: 1u64,
+        source: .BytesNear { bytes: [byte] },
+    }
+}
+
+pub struct ScriptedState {
+    served: u64,
+    buf: Vec<u8>,
+    pos: u64,
+    collide_until: u64,
+}
+
+pub layer drop.CollisionRandom: std.sys.Random {
+    let state: std.sync.Shared<std.sync.Mutex<ScriptedState>> =
+        std.sync.Shared.new_mutex<ScriptedState>(
+            ScriptedState { served: 0u64, buf: [], pos: 0u64, collide_until: 22u64 },
+        )
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        scripted_bytes(state, n)
+    }
+}
+
+pub layer drop.BoundaryRandom: std.sys.Random {
+    let state: std.sync.Shared<std.sync.Mutex<ScriptedState>> =
+        std.sync.Shared.new_mutex<ScriptedState>(
+            ScriptedState { served: 0u64, buf: [], pos: 0u64, collide_until: 1002u64 },
+        )
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        scripted_bytes(state, n)
+    }
+}
+
+pub layer drop.ExhaustionRandom: std.sys.Random {
+    let state: std.sync.Shared<std.sync.Mutex<ScriptedState>> =
+        std.sync.Shared.new_mutex<ScriptedState>(
+            ScriptedState { served: 0u64, buf: [], pos: 0u64, collide_until: 1012u64 },
+        )
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        scripted_bytes(state, n)
+    }
+}
+
+priv fn scripted_bytes(state: std.sync.Shared<std.sync.Mutex<ScriptedState>>, n: u64) -> Vec<u8> {
+    std.sync.Shared.with_mutex(state) { mut s =>
+        let out: Vec<u8> = Vec.with_capacity<u8>(n)
+        for _i in 0..n {
+            if s.pos >= s.buf.len() {
+                let w: u64 = if s.served < s.collide_until { 10007u64 } else { 40009u64 }
+                s.served = s.served + 1u64
+                s.buf = []
+                s.pos = 0u64
+                for j in 0..8u64 {
+                    s.buf.push((w >> (56u64 - 8u64 * j)).to_u8())
+                }
+            }
+            out.push(s.buf[s.pos])
+            s.pos = s.pos + 1u64
+        }
+        out
+    }
+}
+
+test "hides a drop once its duration elapses" {
+    provide { std.sys.Clock.Test, drop.MovingRandom } {
+        let ledger = DropLedger.new()?
+        let drop = ledger.create(text_content("f.txt", 97u8), std.time.millis(1000), .None)?
+        assert ledger.resolve(drop.address).is_some()
+        std.sys.Clock.Test.advance(std.time.millis(1001))
+        assert ledger.resolve(drop.address).is_none()
+    }
+}
+
+test "keeps a drop available before it expires" {
+    provide { std.sys.Clock.Test, drop.MovingRandom } {
+        let ledger = DropLedger.new()?
+        let drop = ledger.create(text_content("f.txt", 97u8), std.time.millis(60000), .None)?
+        std.sys.Clock.Test.advance(std.time.millis(59999))
+        assert ledger.resolve(drop.address).is_some()
+    }
+}
+
+test "expires at the exact expiry instant" {
+    provide { std.sys.Clock.Test, drop.MovingRandom } {
+        let ledger = DropLedger.new()?
+        let drop = ledger.create(text_content("f.txt", 97u8), std.time.millis(1000), .None)?
+        std.sys.Clock.Test.advance(std.time.millis(1000))
+        assert ledger.resolve(drop.address).is_none()
+        assert ledger.has_expired(drop.address)
+    }
+}
+
+test "reports expiry state" {
+    provide { std.sys.Clock.Test, drop.MovingRandom } {
+        let ledger = DropLedger.new()?
+        let drop = ledger.create(text_content("f.txt", 97u8), std.time.millis(5000), .None)?
+        assert !ledger.has_expired(drop.address)
+        std.sys.Clock.Test.advance(std.time.millis(5001))
+        assert ledger.has_expired(drop.address)
+    }
+}
+
+test "stores a drop at the root address when alias is used" {
+    provide { std.sys.Clock.Test, drop.MovingRandom } {
+        let ledger = DropLedger.new()?
+        let drop = ledger.create(text_content("bedtimestory.txt", 97u8), std.time.millis(300000), .Some(.Root))?
+        assert drop.address == .Root
+        assert ledger.resolve(.Root).is_some()
+    }
+}
+
+test "does not resolve a slug drop at the root address" {
+    provide { std.sys.Clock.Test, drop.MovingRandom } {
+        let ledger = DropLedger.new()?
+        ledger.create(text_content("bedtimestory.txt", 97u8), std.time.millis(300000), .None)?
+        assert ledger.resolve(.Root).is_none()
+    }
+}
+
+test "returns undefined for non-existent sessions" {
+    provide { std.sys.Clock.Test, drop.MovingRandom } {
+        let ledger = DropLedger.new()?
+        assert ledger.resolve(.Slug { value: "non-existent" }).is_none()
+        assert !ledger.has_expired(.Slug { value: "non-existent" })
+    }
+}
+
+test "removes all drops on clear" {
+    provide { std.sys.Clock.Test, drop.MovingRandom } {
+        let ledger = DropLedger.new()?
+        let a = ledger.create(text_content("f.txt", 97u8), std.time.millis(300000), .None)?
+        let b = ledger.create(text_content("f.txt", 97u8), std.time.millis(300000), .None)?
+        let c = ledger.create(text_content("f.txt", 97u8), std.time.millis(300000), .None)?
+        assert ledger.resolve(a.address).is_some()
+        assert ledger.resolve(b.address).is_some()
+        assert ledger.resolve(c.address).is_some()
+        ledger.clear()
+        assert ledger.resolve(a.address).is_none()
+        assert ledger.resolve(b.address).is_none()
+        assert ledger.resolve(c.address).is_none()
+    }
+}
+
+test "assigns a unique slug to every created drop" {
+    provide { std.sys.Clock.Test, drop.MovingRandom } {
+        let ledger = DropLedger.new()?
+        let slugs: Set<str> = Set.new()
+        for _i in 0..100u64 {
+            let drop = ledger.create(text_content("f.txt", 97u8), std.time.millis(300000), .None)?
+            let slug = match drop.address {
+                .Slug { value } => value,
+                .Root => "",
+            }
+            assert !slugs.contains(slug.clone())
+            slugs.insert(move slug)
+        }
+    }
+}
+
+test "retries generation when a candidate slug is already taken" {
+    provide { std.sys.Clock.Test, drop.CollisionRandom } {
+        let ledger = DropLedger.new()?
+        let first = ledger.create(text_content("f.txt", 97u8), std.time.millis(300000), .None)?
+        let second = ledger.create(text_content("f.txt", 97u8), std.time.millis(300000), .None)?
+        assert second.address != first.address
+        assert ledger.resolve(first.address).is_some()
+        assert ledger.resolve(second.address).is_some()
+    }
+}
+
+test "gives up after 100 colliding slug candidates" {
+    provide { std.sys.Clock.Test, drop.ExhaustionRandom } {
+        let ledger = DropLedger.new()?
+        ledger.create(text_content("f.txt", 97u8), std.time.millis(300000), .None)?
+        let exhausted = try {
+            ledger.create(text_content("f.txt", 97u8), std.time.millis(300000), .None)?
+            false
+        } catch {
+            CreateError.SlugExhausted => true,
+            std.os.Errno { .. } => false,
+        }
+        assert exhausted
+    }
+}
+
+
+test "never resolves at or after expiry" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _trial in 0..200u64 {
+        let duration_ms: u64 = rng.range_u64(0u64, 3600001u64)
+        let advance_ms: u64 = rng.range_u64(0u64, 3600001u64)
+        provide { std.sys.Clock.Test, drop.MovingRandom } {
+            let ledger = DropLedger.new()?
+            let drop = ledger.create(
+                text_content("f.txt", 97u8),
+                std.time.millis(duration_ms.to_i64()),
+                .None,
+            )?
+            std.sys.Clock.Test.advance(std.time.millis(advance_ms.to_i64()))
+            assert ledger.resolve(drop.address).is_some() == (advance_ms < duration_ms)
+            assert ledger.has_expired(drop.address) == (advance_ms >= duration_ms)
+        }
+    }
+}
+
+test "succeeds when the hundredth slug candidate is free" {
+    provide { std.sys.Clock.Test, drop.BoundaryRandom } {
+        let ledger = DropLedger.new()?
+        let first = ledger.create(text_content("f.txt", 97u8), std.time.millis(300000), .None)?
+        let second = ledger.create(text_content("f.txt", 97u8), std.time.millis(300000), .None)?
+        assert second.address != first.address
+        assert ledger.resolve(second.address).is_some()
+    }
+}

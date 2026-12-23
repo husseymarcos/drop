@@ -1,0 +1,99 @@
+name: Blood
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  blood:
+    name: Blood (${{ matrix.host }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, host: macos-arm64 }
+          - { os: ubuntu-latest, host: linux-x86_64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Clang 16+ and lld (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+          clang --version
+          ld.lld --version
+          major=$(clang --version | sed -n 's/.*version \([0-9][0-9]*\)\..*/\1/p' | head -n 1)
+          if [ -z "$major" ] || [ "$major" -lt 16 ]; then
+            echo "Clang 16 or newer is required" >&2
+            exit 1
+          fi
+
+      - name: Install pinned Blood v0.0.19 (checksum-verified)
+        env:
+          HOST: ${{ matrix.host }}
+        run: |
+          set -eu
+          ver=0.0.19
+          archive="blood-$ver-$HOST.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v$ver"
+          tmp=$(mktemp -d)
+          curl -fsSL "$base/$archive" -o "$tmp/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+          grep "  $archive\$" "$tmp/SHA256SUMS.txt" > "$tmp/archive.sha256"
+          if command -v sha256sum >/dev/null; then
+            (cd "$tmp" && sha256sum -c archive.sha256)
+          else
+            (cd "$tmp" && shasum -a 256 -c archive.sha256)
+          fi
+          mkdir "$tmp/install"
+          tar -xzf "$tmp/$archive" -C "$tmp/install"
+          test -x "$tmp/install/blood"
+          test -s "$tmp/install/std-store/sysroot.k2"
+          echo "$tmp/install" >> "$GITHUB_PATH"
+          "$tmp/install/blood" --version | grep -q '^blood 0\.0\.19 '
+
+      - name: Blood version matches package.json
+        run: blood/check-version.sh
+
+      - name: Embedded views match src/views
+        run: python3 blood/generate_views.py --check
+
+      - name: Fetch pinned deps, check, lint, test and build
+        working-directory: blood
+        run: |
+          blood pkg fetch
+          blood check
+          blood lint
+          blood test
+          blood build
+
+      - name: Smoke test drop --version
+        run: |
+          expected=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' package.json | head -n 1)
+          test -n "$expected"
+          actual=$(blood/drop --version)
+          if [ "$actual" != "$expected" ]; then
+            echo "drop --version printed '$actual', expected '$expected'" >&2
+            exit 1
+          fi
+          test "$(blood/drop -v)" = "$expected"
+          echo "drop --version -> $actual"
+
+      - name: Setup Bun for contract tests
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: npm package tests (postinstall platform, checksum and version resolution)
+        run: bun test tests/npm/
+
+      - name: Contract tests (sending, receive and alias)
+        run: DROP_BIN="$PWD/blood/drop" bun test tests/contract/cli.test.ts tests/contract/download.test.ts tests/contract/folder.test.ts tests/contract/lifecycle.test.ts tests/contract/receive.test.ts tests/contract/alias.test.ts

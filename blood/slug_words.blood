@@ -1,0 +1,57 @@
+// MIT License
+//
+// Copyright (c) 2025 - Aris Ripandi
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+// Word lists copied from memorable-ids 0.2.0 (adjectives and nouns only; the
+// generator uses two components, an adjective then a noun).
+namespace drop
+
+pub const ADJECTIVES: [str; 87] = [
+    "cute", "dapper", "large", "small", "long", "short",
+    "thick", "narrow", "deep", "flat", "whole", "low",
+    "high", "near", "far", "fast", "quick", "slow",
+    "early", "late", "bright", "dark", "cloudy", "warm",
+    "cool", "cold", "windy", "noisy", "loud", "quiet",
+    "dry", "clear", "hard", "soft", "heavy", "light",
+    "strong", "weak", "tidy", "clean", "dirty", "empty",
+    "full", "close", "thirsty", "hungry", "fat", "old",
+    "fresh", "dead", "healthy", "sweet", "sour", "bitter",
+    "salty", "good", "bad", "great", "important", "useful",
+    "expensive", "cheap", "free", "difficult", "able", "rich",
+    "afraid", "brave", "fine", "sad", "proud", "comfortable",
+    "happy", "clever", "interesting", "famous", "exciting", "funny",
+    "kind", "polite", "fair", "busy", "lazy", "lucky",
+    "careful", "safe", "dangerous"
+]
+
+pub const NOUNS: [str; 72] = [
+    "rabbit", "badger", "fox", "chicken", "bat", "deer",
+    "snake", "hare", "hedgehog", "platypus", "mole", "mouse",
+    "otter", "rat", "squirrel", "stoat", "weasel", "crow",
+    "dove", "duck", "goose", "hawk", "heron", "kingfisher",
+    "owl", "peacock", "pheasant", "pigeon", "robin", "rook",
+    "sparrow", "starling", "swan", "ant", "bee", "butterfly",
+    "dragonfly", "fly", "moth", "spider", "pike", "salmon",
+    "trout", "frog", "newt", "toad", "crab", "lobster",
+    "clam", "cockle", "mussel", "oyster", "snail", "cow",
+    "dog", "donkey", "goat", "horse", "pig", "sheep",
+    "ferret", "gerbil", "guinea-pig", "parrot", "book", "table",
+    "chair", "lamp", "phone", "computer", "window", "door"
+]

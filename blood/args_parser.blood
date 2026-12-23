@@ -1,0 +1,560 @@
+namespace drop.args_parser
+
+/// How a drop is shared: sending one file, or receiving uploads.
+@derive(Copy, Eq)
+pub enum Mode { Send, Receive }
+
+/// The parsed command line. Mirrors `DropConfig` in the Bun version.
+@derive(Eq)
+pub struct Config {
+    pub mode: Mode
+    pub file_path: Option<str>
+    pub duration_ms: f64
+    pub port: u64
+    pub alias: Option<str>
+    pub host: Option<str>
+    pub max_upload_bytes: u64
+}
+
+/// The outcome of parsing arguments. `Error` carries the full line to
+/// report; see `drop.help.error_output`.
+@derive(Eq)
+pub enum Parsed { Config(Config), Help, Version, Error(str) }
+
+/// Scanned options before validation. A `str` option is present when
+/// its flag was given, even with an empty value.
+priv struct Raw {
+    file: Option<str>
+    time: Option<str>
+    port: Option<str>
+    alias: Option<str>
+    host: Option<str>
+    max_upload: Option<str>
+    help: bool
+    version: bool
+    positionals: Vec<str>
+}
+
+/// Parses arguments (without the program name) into a `Parsed`.
+/// Never prints, exits, or fails: every input yields a `Parsed`.
+pub fn parse_args(args: Vec<str>) -> Parsed {
+    match scan(args) {
+        .Ok(raw) => {
+            if raw.help {
+                return .Help
+            }
+            if raw.version {
+                return .Version
+            }
+            build(move raw)
+        }
+        .Err(inner) => .Error("Failed to parse arguments: $inner"),
+    }
+}
+
+priv fn rejected(inner: str) -> Parsed {
+    .Error("Failed to parse arguments: $inner")
+}
+
+/// Validates scanned options in the Bun version's order: duration,
+/// alias, file, port, then upload size.
+priv fn build(move raw: Raw) -> Parsed {
+    let duration_ms = match parse_duration(raw.time.clone() ?? "5m") {
+        .Ok(ms) => ms,
+        .Err(inner) => return rejected(inner),
+    }
+    let alias = match parse_alias(raw.alias.clone()) {
+        .Ok(a) => a,
+        .Err(inner) => return rejected(inner),
+    }
+    let receiving = match raw.positionals.get_view(0) {
+        .Some(first) => first == "receive",
+        .None => false,
+    }
+    let mode: Mode = if receiving { .Receive } else { .Send }
+    let flagged = raw.file.clone()
+    let file_path: Option<str> = if receiving {
+        if raw.positionals.len() > 1 || flagged is .Some(_) {
+            return rejected("drop receive does not take a file. Run drop <file> to send one.")
+        }
+        .None
+    } else {
+        let count = raw.positionals.len() + (if flagged is .Some(_) { 1 } else { 0 })
+        if count == 0 {
+            return rejected("Missing file. Usage: drop <file> [-t 10m]")
+        }
+        if count > 1 {
+            return rejected("Drop shares one file at a time. Pass a folder to share several.")
+        }
+        match move flagged {
+            .Some(f) => .Some(f),
+            .None => .Some(raw.positionals.get_cloned(0) ?? ""),
+        }
+    }
+    let port: u64 = match raw.port.clone() {
+        .Some(v) => {
+            if v.is_empty() {
+                8080
+            } else {
+                match parse_port(v) {
+                    .Ok(p) => p,
+                    .Err(inner) => return rejected(inner),
+                }
+            }
+        },
+        .None => if alias is .Some(_) { 80 } else { 8080 },
+    }
+    let host: Option<str> = match raw.host.clone() {
+        .Some(h) => {
+            let t = trim_js(h)
+            if t.is_empty() {
+                .None
+            } else {
+                .Some(t)
+            }
+        }
+        .None => .None,
+    }
+    let max_upload_bytes: u64 = match raw.max_upload.clone() {
+        .Some(v) => match parse_size(v) {
+            .Ok(n) => n,
+            .Err(inner) => return rejected(inner),
+        },
+        .None => 1073741824,
+    }
+    .Config(Config {
+        mode
+        file_path
+        duration_ms
+        port
+        alias
+        host
+        max_upload_bytes
+    })
+}
+
+/// Scans tokens the way `node:util` `parseArgs` (strict) does, so the
+/// same inputs win or fail the same way. `Err` is the inner message,
+/// without the `Failed to parse arguments: ` prefix.
+priv fn scan(args: Vec<str>) -> Result<Raw, str> {
+    let raw = Raw { file: .None, time: .None, port: .None, alias: .None, host: .None, max_upload: .None, help: false, version: false, positionals: [] }
+    let after_dd = false
+    let i: u64 = 0
+    while i < args.len() {
+        let tok = args.get_cloned(i) ?? ""
+        if after_dd || tok == "-" || tok.is_empty() || !tok.starts_with("-") {
+            raw.positionals.push(move tok)
+            i += 1
+            continue
+        }
+        if tok == "--" {
+            after_dd = true
+            i += 1
+            continue
+        }
+        if tok.starts_with("--") {
+            let eq = find_byte(tok, '=', 2)
+            let name: str = match eq {
+                .Some(p) => tok[2..p].clone(),
+                .None => tok[2..].clone(),
+            }
+            if name == "help" || name == "version" {
+                if eq is .Some(_) {
+                    return .Err(bool_value_error(name))
+                }
+                if name == "help" {
+                    raw.help = true
+                } else {
+                    raw.version = true
+                }
+                i += 1
+                continue
+            }
+            if is_string_option(name) {
+                let value: str = match eq {
+                    .Some(p) => tok[p + 1..].clone(),
+                    .None => {
+                        if i + 1 >= args.len() {
+                            return .Err("Option '${missing_display(name)}' argument missing")
+                        }
+                        let next = args.get_cloned(i + 1) ?? ""
+                        if next.len() > 1 && next.starts_with("-") {
+                            return .Err("Option '--$name' argument is ambiguous.\nDid you forget to specify the option argument for '--$name'?\nTo specify an option argument starting with a dash use '--$name=-XYZ'.")
+                        }
+                        i += 1
+                        next
+                    }
+                }
+                set_field(mut raw, name, move value)
+                i += 1
+                continue
+            }
+            let shown: str = match eq {
+                .Some(p) if p > 2 => tok[..p].clone(),
+                _ => tok.clone(),
+            }
+            return .Err(unknown_option(shown))
+        }
+        let at: u64 = 1
+        let bundle_done = false
+        while at < tok.len() && !bundle_done {
+            let pair = first_char(tok, at)
+            let c = pair.0
+            let clen = pair.1
+            let spelling: str = if tok.len() == clen + 1 && c <= 65535 { "-${display_char(c)}" } else { display_char(c) }
+            if c == 104 {
+                raw.help = true
+            } else if c == 118 {
+                raw.version = true
+            } else if c == 102 || c == 116 || c == 112 || c == 97 {
+                let long_name = long_of_short(c)
+                let rest_at = at + clen
+                if rest_at < tok.len() {
+                    set_field(mut raw, long_name, tok[rest_at..].clone())
+                    bundle_done = true
+                } else {
+                    if i + 1 >= args.len() {
+                        return .Err("Option '${missing_display(long_name)}' argument missing")
+                    }
+                    let next = args.get_cloned(i + 1) ?? ""
+                    if next.len() > 1 && next.starts_with("-") {
+                        return .Err("Option '$spelling' argument is ambiguous.\nDid you forget to specify the option argument for '$spelling'?\nTo specify an option argument starting with a dash use '--$long_name=-XYZ' or '$spelling-XYZ'.")
+                    }
+                    i += 1
+                    set_field(mut raw, long_name, move next)
+                    bundle_done = true
+                }
+            } else {
+                return .Err(unknown_option(spelling))
+            }
+            at += clen
+        }
+        i += 1
+    }
+    .Ok(raw)
+}
+
+priv fn set_field(mut raw: Raw, name: str, move value: str) {
+    match name {
+        "file" => raw.file = .Some(value),
+        "time" => raw.time = .Some(value),
+        "port" => raw.port = .Some(value),
+        "alias" => raw.alias = .Some(value),
+        "host" => raw.host = .Some(value),
+        _ => raw.max_upload = .Some(value),
+    }
+}
+
+priv fn is_string_option(name: str) -> bool {
+    match name {
+        "file" => true,
+        "time" => true,
+        "port" => true,
+        "alias" => true,
+        "host" => true,
+        "max-upload" => true,
+        _ => false,
+    }
+}
+
+priv fn missing_display(name: str) -> str {
+    match name {
+        "file" => "-f, --file <value>",
+        "time" => "-t, --time <value>",
+        "port" => "-p, --port <value>",
+        "alias" => "-a, --alias <value>",
+        "host" => "--host <value>",
+        _ => "--$name <value>",
+    }
+}
+
+priv fn bool_value_error(name: str) -> str {
+    if name == "help" {
+        "Option '-h, --help' does not take an argument"
+    } else {
+        "Option '-v, --version' does not take an argument"
+    }
+}
+
+priv fn unknown_option(shown: str) -> str {
+    "Unknown option '$shown'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"$shown\""
+}
+
+priv fn long_of_short(c: u32) -> str {
+    match c {
+        102 => "file",
+        116 => "time",
+        112 => "port",
+        _ => "alias",
+    }
+}
+
+priv fn find_byte(s: str, b: u8, from: u64) -> Option<u64> {
+    let i: u64 = from
+    while i < s.len() {
+        if s.byte(i) == b {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The spelling of a short option in an error message. Astral scalars
+/// reach Bun as a lone surrogate half, which prints as U+FFFD.
+priv fn display_char(c: u32) -> str {
+    if c > 65535 {
+        std.text.from_scalar(65533)
+    } else {
+        std.text.from_scalar(c)
+    }
+}
+
+/// The code point at byte `at` and its length in bytes. Callers keep
+/// `at` on a character boundary inside `s`, which is valid UTF-8.
+priv fn first_char(s: str, at: u64) -> (u32, u64) {
+    let b0 = s.byte(at)
+    if b0 < 128 {
+        return (b0.to_u32(), 1)
+    }
+    if b0 < 224 {
+        let b1 = s.byte(at + 1)
+        return (((b0.to_u32() & 31) << 6) | (b1.to_u32() & 63), 2)
+    }
+    if b0 < 240 {
+        let b1 = s.byte(at + 1)
+        let b2 = s.byte(at + 2)
+        return (((b0.to_u32() & 15) << 12) | ((b1.to_u32() & 63) << 6) | (b2.to_u32() & 63), 3)
+    }
+    let b1 = s.byte(at + 1)
+    let b2 = s.byte(at + 2)
+    let b3 = s.byte(at + 3)
+    (((b0.to_u32() & 7) << 18) | ((b1.to_u32() & 63) << 12) | ((b2.to_u32() & 63) << 6) | (b3.to_u32() & 63), 4)
+}
+
+/// Parses a duration (`90s`, `5m`, `1h`, `1.5h`, `2d`, or bare seconds
+/// like `300`) into fractional milliseconds, as the Bun version does.
+priv fn parse_duration(value: str) -> Result<f64, str> {
+    let err = "Invalid time format: \"$value\". Use formats like: 5m, 1h, 90s, or seconds (300)"
+    let n = lower_js(trim_js(value))
+    let num_end = match scan_number(n) {
+        .Some(end) => end,
+        .None => return .Err(err),
+    }
+    let at = skip_js_ws(n, num_end)
+    let mult: f64 = if at >= n.len() {
+        1000.0
+    } else if at + 1 == n.len() {
+        match n.byte(at) {
+            115 => 1000.0,
+            109 => 60000.0,
+            104 => 3600000.0,
+            100 => 86400000.0,
+            _ => return .Err(err),
+        }
+    } else {
+        return .Err(err)
+    }
+    let num = try { std.num.parse_f64(n[..num_end])? } catch { std.Malformed { .. } => return .Err(err) }
+    let ms = num * mult
+    if ms.is_nan() || ms <= 0.0 {
+        return .Err(err)
+    }
+    .Ok(ms)
+}
+
+/// Parses a byte size (`500mb`, `2gb`, or a bare byte count) into
+/// bytes, floored like the Bun version.
+priv fn parse_size(value: str) -> Result<u64, str> {
+    let err = "Invalid size: \"$value\". Use formats like: 500mb, 2gb"
+    let t = lower_js(trim_js(value))
+    let num_end = match scan_number(t) {
+        .Some(end) => end,
+        .None => return .Err(err),
+    }
+    let at = skip_js_ws(t, num_end)
+    let mult: f64 = match t[at..].clone() {
+        "" => 1.0,
+        "b" => 1.0,
+        "k" => 1024.0,
+        "kb" => 1024.0,
+        "m" => 1048576.0,
+        "mb" => 1048576.0,
+        "g" => 1073741824.0,
+        "gb" => 1073741824.0,
+        _ => return .Err(err),
+    }
+    let num = try { std.num.parse_f64(t[..num_end])? } catch { std.Malformed { .. } => return .Err(err) }
+    let bytes = num * mult
+    if bytes.is_finite() && bytes > 0.0 {
+        .Ok(bytes.to_u64())
+    } else {
+        .Err(err)
+    }
+}
+
+/// Parses a port like `parseInt(value, 10)`: leading whitespace and an
+/// optional sign, then digits up to the first non-digit.
+priv fn parse_port(value: str) -> Result<u64, str> {
+    let err = "Invalid port: \"$value\". Use a number between 1 and 65535"
+    let len = value.len()
+    let at = skip_js_ws(value, 0)
+    let neg = false
+    if at < len && (value.byte(at) == 43 || value.byte(at) == 45) {
+        neg = value.byte(at) == 45
+        at += 1
+    }
+    let acc: f64 = 0.0
+    let digits: u64 = 0
+    while at < len && is_digit(value.byte(at)) {
+        acc = acc * 10.0 + (value.byte(at) - 48).to_f64()
+        digits += 1
+        at += 1
+    }
+    if digits == 0 {
+        return .Err(err)
+    }
+    let parsed = if neg { -acc } else { acc }
+    if parsed < 1.0 || parsed > 65535.0 || parsed.is_nan() {
+        return .Err(err)
+    }
+    .Ok(parsed.to_u64())
+}
+
+/// Normalizes an alias: trims, lowercases, and removes one trailing
+/// `.local`. An empty value means no alias, as in the Bun version.
+priv fn parse_alias(move value: Option<str>) -> Result<Option<str>, str> {
+    let a = match move value {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    }
+    if a.is_empty() {
+        return .Ok(.None)
+    }
+    let t = trim_js(a)
+    if t.is_empty() {
+        return .Err("Alias cannot be empty")
+    }
+    let lowered = lower_js(t)
+    let base: str = if lowered.ends_with(".local") {
+        lowered[..lowered.len() - 6].clone()
+    } else {
+        lowered
+    }
+    if is_valid_alias(base) {
+        .Ok(.Some(base))
+    } else {
+        .Err("Invalid alias format. Use letters, numbers, or hyphens (e.g. john, marcos-laptop)")
+    }
+}
+
+priv fn is_valid_alias(s: str) -> bool {
+    let len = s.len()
+    if len == 0 || len > 63 {
+        return false
+    }
+    if !is_alnum_byte(s.byte(0)) || !is_alnum_byte(s.byte(len - 1)) {
+        return false
+    }
+    let i: u64 = 1
+    while i + 1 < len {
+        let b = s.byte(i)
+        if is_alnum_byte(b) || b == 45 {
+            i += 1
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// End byte of `digits[.digits]` at the start of `s`, if present.
+priv fn scan_number(s: str) -> Option<u64> {
+    let len = s.len()
+    let at: u64 = 0
+    while at < len && is_digit(s.byte(at)) {
+        at += 1
+    }
+    if at == 0 {
+        return .None
+    }
+    if at < len && s.byte(at) == 46 {
+        at += 1
+        let frac_start = at
+        while at < len && is_digit(s.byte(at)) {
+            at += 1
+        }
+        if at == frac_start {
+            return .None
+        }
+    }
+    .Some(at)
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_alnum_byte(b: u8) -> bool {
+    is_digit(b) || (b >= 97 && b <= 122)
+}
+
+/// Trims ECMAScript whitespace (the set `String.prototype.trim` and
+/// the Bun version's regexes use), not just ASCII whitespace.
+priv fn trim_js(s: str) -> str {
+    let start = skip_js_ws(s, 0)
+    let len = s.len()
+    if start >= len {
+        return ""
+    }
+    let end: u64 = len
+    let at: u64 = start
+    while at < len {
+        let pair = first_char(s, at)
+        at += pair.1
+        if !is_js_ws(pair.0) {
+            end = at
+        }
+    }
+    s[start..end].clone()
+}
+
+priv fn skip_js_ws(s: str, at_in: u64) -> u64 {
+    let at: u64 = at_in
+    let len = s.len()
+    while at < len {
+        let pair = first_char(s, at)
+        if !is_js_ws(pair.0) {
+            break
+        }
+        at += pair.1
+    }
+    at
+}
+
+priv fn is_js_ws(c: u32) -> bool {
+    c == 9 || c == 10 || c == 11 || c == 12 || c == 13 || c == 32 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288 || c == 65279
+}
+
+/// Lowercases ASCII letters (plus the Kelvin sign, which JavaScript
+/// lowercases to `k`). Other scalars pass through unchanged, so
+/// non-ASCII input still fails validation exactly where it did.
+priv fn lower_js(s: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    let len = s.len()
+    while at < len {
+        let pair = first_char(s, at)
+        let c = pair.0
+        let lowered: u32 = if c >= 65 && c <= 90 {
+            c + 32
+        } else if c == 8490 {
+            107
+        } else {
+            c
+        }
+        out.push_scalar(lowered)
+        at += pair.1
+    }
+    out
+}

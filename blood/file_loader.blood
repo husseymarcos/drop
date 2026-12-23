@@ -1,0 +1,217 @@
+namespace drop
+
+/// Loads one shared path the way the TS FileLoader does: a file by its
+/// name, MIME type and size from the path alone, a directory as a tar
+/// whose exact size is computed now. Contents are never read here; each
+/// download opens the files again (see `DownloadSource`). A symlink
+/// resolves to its target, as TS `stat` follows it; the path is never
+/// opened just to measure it, so a FIFO cannot block here.
+pub fn load_file(path: str) -> DropContent needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, tar.Error } {
+    let st = std.sys.Fs.stat(path)?
+    if st.kind == .Dir {
+        load_directory(path)?
+    } else if st.kind == .File {
+        file_content(path, st.len)
+    } else if st.kind == .Symlink {
+        let (kind, len) = resolved_kind_size(path)?
+        if kind == .Dir {
+            load_directory(path)?
+        } else if kind == .File {
+            file_content(path, len)
+        } else {
+            fail std.sys.io(.Invalid, path)
+        }
+    } else {
+        fail std.sys.io(.Invalid, path)
+    }
+}
+
+priv fn file_content(path: str, size: u64) -> DropContent {
+    DropContent {
+        file_name: base_name(path),
+        mime_type: mime_type_for(path),
+        size: size,
+        source: .FileNear { path: path.clone() },
+    }
+}
+
+priv fn resolved_kind_size(path: str) -> (std.sys.FileKind, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch { e => {
+        std.sys.Fs.close_quiet(move fd)
+        fail e
+    } }
+    let kind = st.kind
+    let len: u64 = st.len
+    std.sys.Fs.close_quiet(move fd)
+    (kind, len)
+}
+
+/// Lists a directory as the TS FileLoader's directory half does: every
+/// regular file recursively, symbolic links skipped (never followed,
+/// never descended into), other kinds skipped.
+pub fn load_directory(directory_path: str) -> DropContent needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, tar.Error } {
+    let files = list_archive_files(directory_path)?
+    let entries: Vec<TarEntry> = []
+    for i in 0..files.len() {
+        let rel: str = files.get_cloned(i) ?? ""
+        let full: str = std.path.join(directory_path, rel)
+        let st = std.sys.Fs.stat(full)?
+        if st.kind == .File {
+            entries.push(TarEntry.disk(rel, full, st.len))
+        } else if st.kind != .Symlink {
+            fail std.sys.io(.Invalid, full)
+        }
+    }
+    build_tar_content(move entries, base_name(directory_path))?
+}
+
+priv fn list_archive_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<str> = []
+    let pending: Vec<str> = [""]
+    let cursor: u64 = 0
+    while cursor < pending.len() {
+        let rel_dir: str = pending.get_cloned(cursor) ?? ""
+        cursor += 1
+        let children = if rel_dir.is_empty() {
+            std.sys.Fs.list(root)?
+        } else {
+            std.sys.Fs.list(std.path.join(root, rel_dir))?
+        }
+        for i in 0..children.len() {
+            let child = children.get_cloned(i) ?? std.sys.DirEntry { name: "", kind: .Other }
+            if child.kind == .Dir || child.kind == .File {
+                let rel_buf = std.bytes.Bytes.new()
+                if !rel_dir.is_empty() {
+                    rel_buf.push_str(rel_dir)
+                    rel_buf.push_byte(47u8)
+                }
+                rel_buf.push_str(child.name)
+                let rel: str = try { rel_buf.to_str()? } catch { e => fail std.sys.io(.Invalid, root) }
+                if child.kind == .Dir {
+                    pending.push(rel)
+                } else {
+                    files.push(rel)
+                }
+            }
+        }
+    }
+    files
+}
+
+/// The last path segment, ignoring trailing slashes.
+pub fn base_name(path: str) -> str {
+    let end: u64 = path.len()
+    while end > 0 && path.byte(end - 1) == 47 {
+        end -= 1
+    }
+    let start: u64 = 0
+    for i in 0..end {
+        if path.byte(i) == 47 {
+            start = i + 1
+        }
+    }
+    path[start..end].clone()
+}
+
+/// The MIME type Bun reports for a file name: the probed values for common
+/// extensions, `application/octet-stream` for everything else. The
+/// extension comes from `std.path.extension` (the basename's last dot,
+/// excluding a dotfile's leading dot), matched case-insensitively.
+pub fn mime_type_for(file_name: str) -> str {
+    let ext = try { std.path.extension(file_name)? } catch { NotFound { .. } => return "application/octet-stream" }
+    match std.text.ascii_lower_str(ext) {
+        "txt" => "text/plain;charset=utf-8",
+        "html" => "text/html;charset=utf-8",
+        "htm" => "text/html;charset=utf-8",
+        "shtml" => "text/html;charset=utf-8",
+        "css" => "text/css;charset=utf-8",
+        "js" => "text/javascript;charset=utf-8",
+        "mjs" => "text/javascript;charset=utf-8",
+        "ts" => "text/javascript;charset=utf-8",
+        "json" => "application/json;charset=utf-8",
+        "md" => "text/markdown",
+        "csv" => "text/csv",
+        "xml" => "application/xml",
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" => "image/jpeg",
+        "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "svgz" => "image/svg+xml",
+        "ico" => "image/x-icon",
+        "bmp" => "image/x-ms-bmp",
+        "tif" => "image/tiff",
+        "tiff" => "image/tiff",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
+        "avif" => "image/avif",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/x-wav",
+        "ogg" => "audio/ogg",
+        "opus" => "audio/ogg",
+        "flac" => "audio/x-flac",
+        "aac" => "audio/x-aac",
+        "m4a" => "audio/x-m4a",
+        "mp4" => "video/mp4",
+        "m4v" => "video/x-m4v",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        "mkv" => "video/x-matroska",
+        "mpg" => "video/mpeg",
+        "mpeg" => "video/mpeg",
+        "3gp" => "video/3gpp",
+        "zip" => "application/zip",
+        "gz" => "application/gzip",
+        "tar" => "application/x-tar",
+        "bz2" => "application/x-bzip2",
+        "xz" => "application/x-xz",
+        "rar" => "application/x-rar-compressed",
+        "7z" => "application/x-7z-compressed",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "rtf" => "text/rtf",
+        "wasm" => "application/wasm",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "eot" => "application/vnd.ms-fontobject",
+        "iso" => "application/x-iso9660-image",
+        "dmg" => "application/x-apple-diskimage",
+        "exe" => "application/x-msdownload",
+        "jar" => "application/java-archive",
+        "deb" => "application/x-debian-package",
+        "rpm" => "application/x-redhat-package-manager",
+        "apk" => "application/vnd.android.package-archive",
+        "yaml" => "text/yaml",
+        "yml" => "text/yaml",
+        "toml" => "application/toml",
+        "ini" => "text/plain;charset=utf-8",
+        "log" => "text/plain;charset=utf-8",
+        "sh" => "application/x-sh",
+        "ps" => "application/postscript",
+        "eps" => "application/postscript",
+        "ai" => "application/postscript",
+        "java" => "text/x-java-source",
+        "c" => "text/x-c",
+        "cpp" => "text/x-c",
+        "h" => "text/x-c",
+        "rss" => "application/rss+xml",
+        "atom" => "application/atom+xml",
+        "xhtml" => "application/xhtml+xml",
+        "ics" => "text/calendar",
+        "vcf" => "text/x-vcard",
+        "torrent" => "application/x-bittorrent",
+        "nfo" => "text/x-nfo",
+        _ => "application/octet-stream",
+    }
+}

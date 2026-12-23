@@ -1,0 +1,102 @@
+namespace drop.cli
+
+pub struct ShareUrls {
+    pub lan_url: str,
+    pub alias_url: Option<str>,
+}
+
+priv fn scheme_end(url: str) -> u64 {
+    let n = url.len()
+    let i: u64 = 0
+    while i + 2 < n {
+        if url.byte(i) == 58 && url.byte(i + 1) == 47 && url.byte(i + 2) == 47 {
+            return i
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn separator_at(authority: str) -> u64 {
+    let n = authority.len()
+    let i: u64 = 0
+    let last: u64 = n
+    while i < n {
+        if authority.byte(i) == 58 {
+            last = i
+        }
+        i += 1
+    }
+    last
+}
+
+priv fn is_default_port(scheme: str, port: str) -> bool {
+    (scheme == "http" && port == "80") || (scheme == "https" && port == "443")
+}
+
+pub fn build_share_urls(
+    alias: Option<str>,
+    base_url: str,
+    path: str,
+    include_alias: bool,
+) -> ShareUrls {
+    let cut = scheme_end(base_url)
+    let scheme: str = base_url[0..cut].clone()
+    let rest: str = if cut + 3 <= base_url.len() {
+        base_url[cut + 3..].clone()
+    } else {
+        ""
+    }
+    let auth_end = {
+        let n = rest.len()
+        let i: u64 = 0
+        let end: u64 = n
+        while i < n {
+            if rest.byte(i) == 47 {
+                end = i
+                break
+            }
+            i += 1
+        }
+        end
+    }
+    let authority: str = rest[0..auth_end].clone()
+    let sep = separator_at(authority)
+    let (host, port): (str, Option<str>) = if sep < authority.len() {
+        let h: str = authority[0..sep].clone()
+        let p: str = authority[sep + 1..].clone()
+        (h, .Some(p))
+    } else {
+        (authority.clone(), .None)
+    }
+    let shown_port: Option<str> = match port {
+        .Some(p) => {
+            if is_default_port(scheme, p) {
+                .None
+            } else {
+                .Some(p)
+            }
+        }
+        .None => .None,
+    }
+    let lan_authority: str = match shown_port {
+        .Some(p) => "$host:$p",
+        .None => host.clone(),
+    }
+    let lan_url = "$scheme://$lan_authority$path"
+    let alias_url: Option<str> = match alias {
+        .Some(name) => {
+            if include_alias && !name.is_empty() {
+                let alias_authority: str = match shown_port {
+                    .Some(p) => "$name.local:$p",
+                    .None => "$name.local",
+                }
+                .Some("$scheme://$alias_authority$path")
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+    ShareUrls { lan_url, alias_url }
+}

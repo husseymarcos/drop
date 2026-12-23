@@ -1,0 +1,163 @@
+namespace drop
+
+fn download_context(
+    move filename: str,
+    move size: str,
+    move path: str,
+    move expires_at: str,
+) -> TemplateContext {
+    TemplateContext {
+        filename: .Some(filename),
+        size: .Some(size),
+        path: .Some(path),
+        expires_at: .Some(expires_at),
+    }
+}
+
+fn named_context(move filename: str) -> TemplateContext {
+    TemplateContext {
+        filename: .Some(filename),
+        size: .None,
+        path: .None,
+        expires_at: .None,
+    }
+}
+
+fn file_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+fn file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read(path)?
+}
+
+fn asset_content_type(path: str) -> str {
+    match static_asset(path) {
+        .Some(page) => page.content_type.clone(),
+        .None => "",
+    }
+}
+
+test "substitutes placeholders in download template" {
+    let html: str = render_template(
+        .Download,
+        download_context("report.pdf", "2.4 MB", "/swift-wave", "2030-01-01T00:00:00.000Z"),
+    )
+    assert html.contains("report.pdf")
+    assert html.contains("2.4 MB")
+    assert html.contains("/swift-wave")
+    assert html.contains("2030-01-01T00:00:00.000Z")
+    assert !html.contains("{{")
+}
+
+test "substitutes expires_at in root template" {
+    let html: str = render_template(
+        .Root,
+        TemplateContext {
+            filename: .None,
+            size: .None,
+            path: .None,
+            expires_at: .Some("2030-01-01T00:00:00.000Z"),
+        },
+    )
+    assert html.contains("data-expires-at=\"2030-01-01T00:00:00.000Z\"")
+    assert !html.contains("{{")
+}
+
+test "leaves empty strings for missing context keys" {
+    let html: str = render_template(.Download, TemplateContext { filename: .None, size: .None, path: .None, expires_at: .None })
+    assert !html.contains("{{")
+    assert html.contains("<title> · Drop</title>")
+    assert html.contains("data-extension=\"FILE\"")
+    assert html.contains("href=\"?download=1\"")
+}
+
+test "names the file type on the ticket" {
+    assert render_template(.Download, named_context("report.pdf")).contains("data-extension=\"PDF\"")
+    assert render_template(.Download, named_context("photos.tar")).contains("data-extension=\"TAR\"")
+    assert render_template(.Download, named_context("Makefile")).contains("data-extension=\"FILE\"")
+    assert render_template(.Download, named_context("notes.something")).contains("data-extension=\"FILE\"")
+}
+
+test "lets long names wrap at their separators and stay escaped" {
+    let html: str = render_template(.Download, named_context("q4_report_<b>final</b>-v7.pdf"))
+    assert html.contains("q4<wbr>_report<wbr>_&lt;b&gt;final&lt;/b&gt;<wbr>-v7<wbr>.pdf")
+    assert !html.contains("<b>final")
+    assert html.contains("class=\"is-long\"")
+    assert !render_template(.Download, named_context("report.pdf")).contains("class=\"is-long\"")
+    assert render_template(.Download, named_context("vacation-📷📷.jpg")).contains("class=\"is-long\"")
+    let dotted: str = render_template(.Download, named_context(".hidden-file.txt"))
+    assert dotted.contains(".hidden<wbr>-file<wbr>.txt")
+    assert !dotted.contains("<wbr>.hidden")
+}
+
+test "shows names that contain replacement patterns or placeholders as they are" {
+    let html: str = render_template(
+        .Download,
+        TemplateContext {
+            filename: .Some("$&{{SIZE}}.txt"),
+            size: .Some("3 KB"),
+            path: .None,
+            expires_at: .None,
+        },
+    )
+    assert html.contains("<title>$&amp;{{SIZE}}.txt · Drop</title>")
+}
+
+test "shows html and placeholder names as plain text" {
+    let html: str = render_template(
+        .Download,
+        download_context("<b>{{PATH}}</b>.txt", "1 KB", "/swift-wave", ""),
+    )
+    assert html.contains("&lt;b&gt;{{PATH}}&lt;/b&gt;.txt")
+    assert !html.contains("<b>{{PATH}}</b>")
+    assert html.contains("href=\"/swift-wave?download=1\"")
+}
+
+test "embedded assets match source files" {
+    provide { std.sys.Host } {
+        assert file_text("../src/views/root.html")? == ROOT_HTML
+        assert file_text("../src/views/download.html")? == DOWNLOAD_HTML
+        assert file_text("../src/views/not-found.html")? == NOT_FOUND_HTML
+        assert file_text("../src/views/expired.html")? == EXPIRED_HTML
+        assert file_text("../src/views/fonts.css")? == FONTS_CSS
+        assert file_text("../src/views/ticket.css")? == TICKET_CSS
+        assert file_text("../src/views/countdown.js")? == COUNTDOWN_JS
+        assert file_text("../src/views/ticket.js")? == TICKET_JS
+        assert file_text("../src/views/upload.js")? == UPLOAD_JS
+        assert file_text("../src/views/favicon.svg")? == FAVICON_SVG
+        assert std.bytes.cmp(file_bytes("../src/views/fonts/figtree.woff2")?, FIGTREE_FONT) == .Equal
+        assert std.bytes.cmp(file_bytes("../src/views/fonts/fredoka.woff2")?, FREDOKA_FONT) == .Equal
+    }
+}
+
+test "static assets keep their paths content types and status" {
+    assert asset_content_type("/_/fonts.css") == "text/css; charset=utf-8"
+    assert asset_content_type("/_/ticket.css") == "text/css; charset=utf-8"
+    assert asset_content_type("/_/countdown.js") == "application/javascript; charset=utf-8"
+    assert asset_content_type("/_/ticket.js") == "application/javascript; charset=utf-8"
+    assert asset_content_type("/_/upload.js") == "application/javascript; charset=utf-8"
+    assert asset_content_type("/_/favicon.svg") == "image/svg+xml"
+    assert asset_content_type("/_/fonts/figtree.woff2") == "font/woff2"
+    assert asset_content_type("/_/fonts/fredoka.woff2") == "font/woff2"
+    assert static_asset("/_/unknown.css").is_none()
+    assert (match static_asset("/_/fonts.css") {
+        .Some(page) => page.status == 200 && page.bytes.len() == FONTS_CSS.len(),
+        .None => false,
+    })
+    assert (match static_asset("/_/fonts/figtree.woff2") {
+        .Some(page) => std.bytes.cmp(page.bytes, FIGTREE_FONT) == .Equal,
+        .None => false,
+    })
+}
+
+test "not found and expired pages keep their status" {
+    let not_found: Page = render_not_found()
+    assert not_found.status == 404
+    assert not_found.content_type == "text/html; charset=utf-8"
+    assert not_found.bytes.len() == NOT_FOUND_HTML.len()
+    let expired: Page = render_expired()
+    assert expired.status == 410
+    assert expired.content_type == "text/html; charset=utf-8"
+    assert expired.bytes.len() == EXPIRED_HTML.len()
+}

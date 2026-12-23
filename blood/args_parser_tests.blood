@@ -1,0 +1,308 @@
+namespace drop.args_parser
+
+fn expect_config(move r: Parsed) -> Config needs { std.test.Asserts } {
+    match move r {
+        Parsed.Config(c) => c,
+        _ => {
+            assert false
+            Config { mode: .Send, file_path: .None, duration_ms: 0.0, port: 0, alias: .None, host: .None, max_upload_bytes: 0 }
+        }
+    }
+}
+
+fn expect_error(r: Parsed, want: str) needs { std.test.Asserts } {
+    match r {
+        Parsed.Error(message) => assert message == want,
+        _ => assert false,
+    }
+}
+
+fn expect_help(r: Parsed) needs { std.test.Asserts } {
+    match r {
+        Parsed.Help => assert true,
+        _ => assert false,
+    }
+}
+
+fn expect_version(r: Parsed) needs { std.test.Asserts } {
+    match r {
+        Parsed.Version => assert true,
+        _ => assert false,
+    }
+}
+
+test "no arguments is a missing-file error" {
+    expect_error(parse_args([]), "Failed to parse arguments: Missing file. Usage: drop <file> [-t 10m]")
+}
+
+test "receive alone uses defaults" {
+    let c = expect_config(parse_args(["receive"]))
+    assert c.mode == Mode.Receive
+    assert c.file_path is .None
+    assert c.duration_ms == 300000.0
+    assert c.port == 8080
+    assert c.max_upload_bytes == 1073741824
+}
+
+test "help flags show help" {
+    expect_help(parse_args(["-h"]))
+    expect_help(parse_args(["--help"]))
+    expect_help(parse_args(["-f", "file.txt", "-t", "5m", "-h"]))
+}
+
+test "help beats version and invalid values" {
+    expect_help(parse_args(["--help", "--version"]))
+    expect_help(parse_args(["-hv"]))
+    expect_help(parse_args(["--help", "-t", "bogus"]))
+}
+
+test "version flags show version" {
+    expect_version(parse_args(["-v"]))
+    expect_version(parse_args(["--version"]))
+    expect_version(parse_args(["--version", "-t", "bogus", "-f", "x.txt"]))
+}
+
+test "lexical errors beat help" {
+    expect_error(parse_args(["-h", "--bogus"]), "Failed to parse arguments: Unknown option '--bogus'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"--bogus\"")
+}
+
+test "unknown options" {
+    expect_error(parse_args(["--ver"]), "Failed to parse arguments: Unknown option '--ver'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"--ver\"")
+    expect_error(parse_args(["-z"]), "Failed to parse arguments: Unknown option '-z'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"-z\"")
+    expect_error(parse_args(["-vz"]), "Failed to parse arguments: Unknown option 'z'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"z\"")
+    expect_error(parse_args(["--bogus=1"]), "Failed to parse arguments: Unknown option '--bogus'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"--bogus\"")
+    expect_error(parse_args(["-h=true"]), "Failed to parse arguments: Unknown option '='. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"=\"")
+    expect_error(parse_args(["-😀"]), "Failed to parse arguments: Unknown option '�'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"�\"")
+}
+
+test "missing option values" {
+    expect_error(parse_args(["--time"]), "Failed to parse arguments: Option '-t, --time <value>' argument missing")
+    expect_error(parse_args(["-t"]), "Failed to parse arguments: Option '-t, --time <value>' argument missing")
+    expect_error(parse_args(["-vt"]), "Failed to parse arguments: Option '-t, --time <value>' argument missing")
+    expect_error(parse_args(["--file"]), "Failed to parse arguments: Option '-f, --file <value>' argument missing")
+    expect_error(parse_args(["-p"]), "Failed to parse arguments: Option '-p, --port <value>' argument missing")
+    expect_error(parse_args(["--alias"]), "Failed to parse arguments: Option '-a, --alias <value>' argument missing")
+    expect_error(parse_args(["--host"]), "Failed to parse arguments: Option '--host <value>' argument missing")
+    expect_error(parse_args(["--max-upload"]), "Failed to parse arguments: Option '--max-upload <value>' argument missing")
+}
+
+test "ambiguous option values" {
+    expect_error(parse_args(["--time", "--help"]), "Failed to parse arguments: Option '--time' argument is ambiguous.\nDid you forget to specify the option argument for '--time'?\nTo specify an option argument starting with a dash use '--time=-XYZ'.")
+    expect_error(parse_args(["-t", "-5m", "file.txt"]), "Failed to parse arguments: Option '-t' argument is ambiguous.\nDid you forget to specify the option argument for '-t'?\nTo specify an option argument starting with a dash use '--time=-XYZ' or '-t-XYZ'.")
+    expect_error(parse_args(["-vt", "--bogus"]), "Failed to parse arguments: Option 't' argument is ambiguous.\nDid you forget to specify the option argument for 't'?\nTo specify an option argument starting with a dash use '--time=-XYZ' or 't-XYZ'.")
+}
+
+test "boolean options reject values" {
+    expect_error(parse_args(["--help=true"]), "Failed to parse arguments: Option '-h, --help' does not take an argument")
+    expect_error(parse_args(["--version=x"]), "Failed to parse arguments: Option '-v, --version' does not take an argument")
+}
+
+test "alias option" {
+    let c = expect_config(parse_args(["-f", "file.txt", "-a", "john"]))
+    assert c.alias == .Some("john")
+    assert c.duration_ms == 300000.0
+    let lowered = expect_config(parse_args(["-f", "file.txt", "-a", "John.Local"]))
+    assert lowered.alias == .Some("john")
+    expect_error(parse_args(["-f", "file.txt", "-a", "   "]), "Failed to parse arguments: Alias cannot be empty")
+    expect_error(parse_args(["-f", "file.txt", "-a", "john wifi"]), "Failed to parse arguments: Invalid alias format. Use letters, numbers, or hyphens (e.g. john, marcos-laptop)")
+}
+
+test "alias edges" {
+    let empty = expect_config(parse_args(["-f", "file.txt", "-a", ""]))
+    assert empty.alias is .None
+    assert empty.port == 8080
+    let single = expect_config(parse_args(["-f", "file.txt", "-a", "a"]))
+    assert single.alias == .Some("a")
+    assert single.port == 80
+    let doubled = expect_config(parse_args(["-f", "file.txt", "-a", "a--b"]))
+    assert doubled.alias == .Some("a--b")
+    expect_error(parse_args(["-f", "file.txt", "--alias=-a"]), "Failed to parse arguments: Invalid alias format. Use letters, numbers, or hyphens (e.g. john, marcos-laptop)")
+    expect_error(parse_args(["-f", "file.txt", "-a", "a-"]), "Failed to parse arguments: Invalid alias format. Use letters, numbers, or hyphens (e.g. john, marcos-laptop)")
+    expect_error(parse_args(["-f", "file.txt", "-a", "john.local.local"]), "Failed to parse arguments: Invalid alias format. Use letters, numbers, or hyphens (e.g. john, marcos-laptop)")
+    expect_error(parse_args(["-f", "file.txt", "-a", ".local"]), "Failed to parse arguments: Invalid alias format. Use letters, numbers, or hyphens (e.g. john, marcos-laptop)")
+    let longest = expect_config(parse_args(["-f", "file.txt", "-a", std.text.repeat("a", 63)]))
+    assert longest.alias == .Some(std.text.repeat("a", 63))
+    expect_error(parse_args(["-f", "file.txt", "-a", std.text.repeat("a", 64)]), "Failed to parse arguments: Invalid alias format. Use letters, numbers, or hyphens (e.g. john, marcos-laptop)")
+}
+
+test "default duration and invalid durations" {
+    assert expect_config(parse_args(["receive"])).duration_ms == 300000.0
+    assert expect_config(parse_args(["-f", "video.mp4"])).duration_ms == 300000.0
+    expect_error(parse_args(["-f", "file.txt", "-t", "invalid"]), "Failed to parse arguments: Invalid time format: \"invalid\". Use formats like: 5m, 1h, 90s, or seconds (300)")
+    expect_error(parse_args(["-f", "file.txt", "-t", "5x"]), "Failed to parse arguments: Invalid time format: \"5x\". Use formats like: 5m, 1h, 90s, or seconds (300)")
+}
+
+test "port configuration" {
+    assert expect_config(parse_args(["-f", "file.txt", "-t", "5m"])).port == 8080
+    assert expect_config(parse_args(["-f", "file.txt", "-t", "5m", "-p", "3000"])).port == 3000
+    assert expect_config(parse_args(["-f", "file.txt", "--port", "9000"])).port == 9000
+    expect_error(parse_args(["-f", "file.txt", "-p", "abc"]), "Failed to parse arguments: Invalid port: \"abc\". Use a number between 1 and 65535")
+    expect_error(parse_args(["-f", "file.txt", "-p", "70000"]), "Failed to parse arguments: Invalid port: \"70000\". Use a number between 1 and 65535")
+    expect_error(parse_args(["-f", "file.txt", "-p", "0"]), "Failed to parse arguments: Invalid port: \"0\". Use a number between 1 and 65535")
+    assert expect_config(parse_args(["-f", "file.txt", "-t", "5m", "-a", "john"])).port == 80
+    assert expect_config(parse_args(["-f", "file.txt", "-t", "5m", "-a", "john", "-p", "8080"])).port == 8080
+}
+
+test "port edges" {
+    assert expect_config(parse_args(["-f", "file.txt", "-p", "1"])).port == 1
+    assert expect_config(parse_args(["-f", "file.txt", "-p", "65535"])).port == 65535
+    expect_error(parse_args(["-f", "file.txt", "-p", "65536"]), "Failed to parse arguments: Invalid port: \"65536\". Use a number between 1 and 65535")
+    assert expect_config(parse_args(["-f", "file.txt", "-p", "3000abc"])).port == 3000
+    assert expect_config(parse_args(["-f", "file.txt", "-p", "3.5"])).port == 3
+    assert expect_config(parse_args(["-f", "file.txt", "--port=+3000"])).port == 3000
+    assert expect_config(parse_args(["-f", "file.txt", "-p", " 3000 "])).port == 3000
+    assert expect_config(parse_args(["-f", "file.txt", "--port="])).port == 8080
+    assert expect_config(parse_args(["-f", "file.txt", "-a", "john", "--port="])).port == 8080
+    expect_error(parse_args(["-f", "file.txt", "--port=0x10"]), "Failed to parse arguments: Invalid port: \"0x10\". Use a number between 1 and 65535")
+    expect_error(parse_args(["-f", "file.txt", "-p", " "]), "Failed to parse arguments: Invalid port: \" \". Use a number between 1 and 65535")
+    expect_error(parse_args(["-f", "file.txt", "--port=-5"]), "Failed to parse arguments: Invalid port: \"-5\". Use a number between 1 and 65535")
+}
+
+test "positional path and modes" {
+    let c = expect_config(parse_args(["./report.pdf", "-t", "10m"]))
+    assert c.mode == Mode.Send
+    assert c.file_path == .Some("./report.pdf")
+    assert c.duration_ms == 600000.0
+    assert expect_config(parse_args(["-f", "video.mp4"])).file_path == .Some("video.mp4")
+    expect_error(parse_args(["a.txt", "-f", "b.txt"]), "Failed to parse arguments: Drop shares one file at a time. Pass a folder to share several.")
+    expect_error(parse_args(["-t", "5m"]), "Failed to parse arguments: Missing file. Usage: drop <file> [-t 10m]")
+    let r = expect_config(parse_args(["receive", "-t", "30m"]))
+    assert r.mode == Mode.Receive
+    assert r.file_path is .None
+    assert r.duration_ms == 1800000.0
+    expect_error(parse_args(["receive", "x.txt"]), "Failed to parse arguments: drop receive does not take a file. Run drop <file> to send one.")
+    assert expect_config(parse_args(["a.txt", "--host", "en0"])).host == .Some("en0")
+    assert expect_config(parse_args(["a.txt", "--host", "192.168.1.20"])).host == .Some("192.168.1.20")
+    assert expect_config(parse_args(["a.txt"])).host is .None
+    assert expect_config(parse_args(["receive"])).max_upload_bytes == 1073741824
+    assert expect_config(parse_args(["receive", "--max-upload", "200mb"])).max_upload_bytes == 209715200
+    assert expect_config(parse_args(["receive", "--max-upload", "2G"])).max_upload_bytes == 2147483648
+    expect_error(parse_args(["receive", "--max-upload", "lots"]), "Failed to parse arguments: Invalid size: \"lots\". Use formats like: 500mb, 2gb")
+}
+
+test "positional edges" {
+    let after_flags = expect_config(parse_args(["-t", "5m", "receive"]))
+    assert after_flags.mode == Mode.Receive
+    expect_error(parse_args(["x.txt", "receive"]), "Failed to parse arguments: Drop shares one file at a time. Pass a folder to share several.")
+    expect_error(parse_args(["receive", "-f", "x.txt"]), "Failed to parse arguments: drop receive does not take a file. Run drop <file> to send one.")
+    let named_receive = expect_config(parse_args(["-f", "receive"]))
+    assert named_receive.mode == Mode.Send
+    assert named_receive.file_path == .Some("receive")
+    let dashed = expect_config(parse_args(["--", "receive"]))
+    assert dashed.mode == Mode.Receive
+    let dash_file = expect_config(parse_args(["--", "-h"]))
+    assert dash_file.file_path == .Some("-h")
+    let empty_file = expect_config(parse_args([""]))
+    assert empty_file.file_path == .Some("")
+    assert expect_config(parse_args(["a.txt", "--host", "  en0  "])).host == .Some("en0")
+    assert expect_config(parse_args(["a.txt", "--host", "   "])).host is .None
+}
+
+test "time formats" {
+    assert expect_config(parse_args(["-f", "file.txt", "-t", "90s"])).duration_ms == 90000.0
+    assert expect_config(parse_args(["-f", "file.txt", "-t", "5m"])).duration_ms == 300000.0
+    assert expect_config(parse_args(["-f", "file.txt", "-t", "1h"])).duration_ms == 3600000.0
+    assert expect_config(parse_args(["-f", "file.txt", "-t", "300"])).duration_ms == 300000.0
+    assert expect_config(parse_args(["-f", "file.txt", "-t", "1.5h"])).duration_ms == 5400000.0
+    assert expect_config(parse_args(["-f", "file.txt", "-t", "2d"])).duration_ms == 172800000.0
+    assert expect_config(parse_args(["-f", "file.txt", "-t", "1.5"])).duration_ms == 1500.0
+    assert expect_config(parse_args(["-f", "file.txt", "-t", "5 m"])).duration_ms == 300000.0
+    assert expect_config(parse_args(["-f", "file.txt", "-t", "5M"])).duration_ms == 300000.0
+    assert expect_config(parse_args(["-f", "file.txt", "-t", "90S"])).duration_ms == 90000.0
+    assert expect_config(parse_args(["-f", "file.txt", "-t", "1.2345s"])).duration_ms == 1234.5
+    assert expect_config(parse_args(["-f", "file.txt", "-t", "0.0005s"])).duration_ms == 0.5
+}
+
+test "time format errors" {
+    expect_error(parse_args(["-f", "file.txt", "--time=+5m"]), "Failed to parse arguments: Invalid time format: \"+5m\". Use formats like: 5m, 1h, 90s, or seconds (300)")
+    expect_error(parse_args(["-f", "file.txt", "-t", ".5h"]), "Failed to parse arguments: Invalid time format: \".5h\". Use formats like: 5m, 1h, 90s, or seconds (300)")
+    expect_error(parse_args(["-f", "file.txt", "-t", "5.h"]), "Failed to parse arguments: Invalid time format: \"5.h\". Use formats like: 5m, 1h, 90s, or seconds (300)")
+    expect_error(parse_args(["-f", "file.txt", "-t", "0"]), "Failed to parse arguments: Invalid time format: \"0\". Use formats like: 5m, 1h, 90s, or seconds (300)")
+    expect_error(parse_args(["-f", "file.txt", "-t", "0s"]), "Failed to parse arguments: Invalid time format: \"0s\". Use formats like: 5m, 1h, 90s, or seconds (300)")
+    expect_error(parse_args(["-f", "file.txt", "--time="]), "Failed to parse arguments: Invalid time format: \"\". Use formats like: 5m, 1h, 90s, or seconds (300)")
+}
+
+test "size formats" {
+    assert expect_config(parse_args(["receive", "--max-upload", "500mb"])).max_upload_bytes == 524288000
+    assert expect_config(parse_args(["receive", "--max-upload", "2gb"])).max_upload_bytes == 2147483648
+    assert expect_config(parse_args(["receive", "--max-upload", "500"])).max_upload_bytes == 500
+    assert expect_config(parse_args(["receive", "--max-upload", "500 mb"])).max_upload_bytes == 524288000
+    assert expect_config(parse_args(["receive", "--max-upload", "1.5gb"])).max_upload_bytes == 1610612736
+    assert expect_config(parse_args(["receive", "--max-upload", "0.5b"])).max_upload_bytes == 0
+    expect_error(parse_args(["receive", "--max-upload", "0"]), "Failed to parse arguments: Invalid size: \"0\". Use formats like: 500mb, 2gb")
+    expect_error(parse_args(["receive", "--max-upload", "0b"]), "Failed to parse arguments: Invalid size: \"0b\". Use formats like: 500mb, 2gb")
+    expect_error(parse_args(["receive", "--max-upload", "1e3"]), "Failed to parse arguments: Invalid size: \"1e3\". Use formats like: 500mb, 2gb")
+    expect_error(parse_args(["receive", "--max-upload=-1gb"]), "Failed to parse arguments: Invalid size: \"-1gb\". Use formats like: 500mb, 2gb")
+}
+
+test "validation order" {
+    expect_error(parse_args(["-f", "file.txt", "-t", "bogus", "-a", "bad alias"]), "Failed to parse arguments: Invalid time format: \"bogus\". Use formats like: 5m, 1h, 90s, or seconds (300)")
+    expect_error(parse_args(["-a", "bad alias"]), "Failed to parse arguments: Invalid alias format. Use letters, numbers, or hyphens (e.g. john, marcos-laptop)")
+    expect_error(parse_args(["-t", "5m", "-p", "abc"]), "Failed to parse arguments: Missing file. Usage: drop <file> [-t 10m]")
+    expect_error(parse_args(["receive", "x.txt", "-p", "abc"]), "Failed to parse arguments: drop receive does not take a file. Run drop <file> to send one.")
+    expect_error(parse_args(["-f", "x.txt", "--max-upload", "lots", "-p", "abc"]), "Failed to parse arguments: Invalid port: \"abc\". Use a number between 1 and 65535")
+}
+
+test "repeated and attached options" {
+    assert expect_config(parse_args(["--time", "5m", "--time", "10m", "-f", "x.txt"])).duration_ms == 600000.0
+    assert expect_config(parse_args(["-f", "x.txt", "-f", "y.txt"])).file_path == .Some("y.txt")
+    let attached = expect_config(parse_args(["-t5m", "file.txt"]))
+    assert attached.duration_ms == 300000.0
+    assert attached.file_path == .Some("file.txt")
+    expect_error(parse_args(["-t=5m", "file.txt"]), "Failed to parse arguments: Invalid time format: \"=5m\". Use formats like: 5m, 1h, 90s, or seconds (300)")
+    assert expect_config(parse_args(["--time=10m", "-f", "x.txt"])).duration_ms == 600000.0
+}
+
+fn check_parsed(r: Parsed) needs { std.test.Asserts } {
+    match r {
+        Parsed.Config(c) => assert c.port >= 1 && c.port <= 65535,
+        Parsed.Help => assert true,
+        Parsed.Version => assert true,
+        Parsed.Error(message) => assert message.starts_with("Failed to parse arguments: "),
+    }
+}
+
+fn next_rand(mut state: u64) -> u64 {
+    state ^= state >> 12
+    state ^= state << 25
+    state ^= state >> 27
+    state
+}
+
+fn random_token(mut state: u64, pool: Vec<u32>) -> str {
+    let out: str = ""
+    let len = next_rand(mut state) % 11
+    let i: u64 = 0
+    while i < len {
+        let idx = next_rand(mut state) % pool.len()
+        out.push_scalar(pool[idx])
+        i += 1
+    }
+    out
+}
+
+test "parser never crashes on random token sequences" (seed: u64) {
+    let state: u64 = seed.wrapping_mul(2685821657736338717).wrapping_add(1442695040888963407)
+    if state == 0 {
+        state = 88172645463325252
+    }
+    let toks: Vec<str> = ["-h", "--help", "-v", "--version", "-t", "5m", "--time", "--time=5m", "-t5m", "-p", "80", "abc", "-f", "file.txt", "receive", "--", "-", "", "--bogus", "-a", "john", "--alias=john.local", "--host", "en0", "--max-upload", "2gb", "-hv", "-vt", "--port=70000", "é", "-é", "--=x", " "]
+    let pool: Vec<u32> = [45, 61, 104, 116, 118, 112, 102, 97, 109, 53, 46, 32, 9, 233, 8490, 160, 128512]
+    let trial: u64 = 0
+    while trial < 3000 {
+        let ntoks = next_rand(mut state) % 9
+        let args: Vec<str> = []
+        let k: u64 = 0
+        while k < ntoks {
+            if next_rand(mut state) % 2 == 0 {
+                let idx = next_rand(mut state) % toks.len()
+                args.push(toks[idx].clone())
+            } else {
+                args.push(random_token(mut state, pool))
+            }
+            k += 1
+        }
+        check_parsed(parse_args(args))
+        trial += 1
+    }
+}

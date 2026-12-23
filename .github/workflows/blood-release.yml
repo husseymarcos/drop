@@ -1,0 +1,326 @@
+name: Blood Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish a prerelease GitHub Release (false = dry run: build, smoke, checksums, upload artifacts only)'
+        type: boolean
+        default: false
+      prerelease_tag:
+        description: 'Prerelease tag to publish, e.g. v1.1.0-blood.1 (required when publish is true)'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    name: Resolve release version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+      publish: ${{ steps.v.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          INPUT_TAG: ${{ inputs.prerelease_tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -eu
+          version=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' package.json | head -n 1)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT" = "push" ]; then
+            case "$REF_NAME" in
+              "v$version")
+                echo "tag=$REF_NAME" >> "$GITHUB_OUTPUT"
+                echo "publish=true" >> "$GITHUB_OUTPUT"
+                echo "prerelease=false" >> "$GITHUB_OUTPUT"
+                ;;
+              "v$version"-?*)
+                echo "tag=$REF_NAME" >> "$GITHUB_OUTPUT"
+                echo "publish=true" >> "$GITHUB_OUTPUT"
+                echo "prerelease=true" >> "$GITHUB_OUTPUT"
+                ;;
+              *)
+                echo "Tag $REF_NAME does not match package.json version $version (expected v$version or v$version-<suffix>)" >&2
+                exit 1
+                ;;
+            esac
+          elif [ "$INPUT_PUBLISH" = "true" ]; then
+            case "$INPUT_TAG" in
+              "v$version"-?*) ;;
+              *)
+                echo "prerelease_tag '$INPUT_TAG' must start with 'v$version-' (e.g. v$version-blood.1)" >&2
+                exit 1
+                ;;
+            esac
+            echo "tag=$INPUT_TAG" >> "$GITHUB_OUTPUT"
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Dry run: building and smoke-testing only, no GitHub Release will be created"
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build ${{ matrix.asset }}
+    needs: resolve
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { asset: drop-darwin-arm64, os: macos-latest, host: macos-arm64 }
+          - { asset: drop-linux-x64, os: ubuntu-latest, host: linux-x86_64, blood_cpu: generic, contract: true }
+          - { asset: drop-linux-arm64, os: ubuntu-24.04-arm, host: linux-arm64 }
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Clang 16+ and lld (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+          clang --version
+          ld.lld --version
+          major=$(clang --version | sed -n 's/.*version \([0-9][0-9]*\)\..*/\1/p' | head -n 1)
+          if [ -z "$major" ] || [ "$major" -lt 16 ]; then
+            echo "Clang 16 or newer is required" >&2
+            exit 1
+          fi
+
+      - name: Install pinned Blood v0.0.19 (checksum-verified)
+        env:
+          HOST: ${{ matrix.host }}
+        run: |
+          set -eu
+          ver=0.0.19
+          archive="blood-$ver-$HOST.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v$ver"
+          tmp=$(mktemp -d)
+          curl -fsSL "$base/$archive" -o "$tmp/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+          grep "  $archive\$" "$tmp/SHA256SUMS.txt" > "$tmp/archive.sha256"
+          if command -v sha256sum >/dev/null; then
+            (cd "$tmp" && sha256sum -c archive.sha256)
+          else
+            (cd "$tmp" && shasum -a 256 -c archive.sha256)
+          fi
+          mkdir "$tmp/install"
+          tar -xzf "$tmp/$archive" -C "$tmp/install"
+          test -x "$tmp/install/blood"
+          test -s "$tmp/install/std-store/sysroot.k2"
+          echo "$tmp/install" >> "$GITHUB_PATH"
+          "$tmp/install/blood" --version | grep -q '^blood 0\.0\.19 '
+
+      - name: Blood version matches package.json
+        run: blood/check-version.sh
+
+      - name: Embedded views match src/views
+        run: python3 blood/generate_views.py --check
+
+      - name: Fetch pinned deps, check, lint, test and build
+        working-directory: blood
+        env:
+          BLOOD_CPU_VALUE: ${{ matrix.blood_cpu }}
+        run: |
+          set -eu
+          blood pkg fetch
+          blood check
+          blood lint
+          blood test
+          if [ -n "$BLOOD_CPU_VALUE" ]; then
+            export BLOOD_CPU="$BLOOD_CPU_VALUE"
+            echo "Building with BLOOD_CPU=$BLOOD_CPU"
+          fi
+          blood build
+
+      - name: Stage asset
+        env:
+          ASSET: ${{ matrix.asset }}
+        run: |
+          set -eu
+          mkdir -p dist
+          cp blood/drop "dist/$ASSET"
+          chmod +x "dist/$ASSET"
+
+      - name: Ad-hoc sign (macOS kills unsigned binaries)
+        if: runner.os == 'macOS'
+        env:
+          ASSET: ${{ matrix.asset }}
+        run: |
+          set -eu
+          codesign --remove-signature "dist/$ASSET" || true
+          codesign --sign - --force "dist/$ASSET"
+          codesign --verify "dist/$ASSET"
+
+      - name: Smoke test (--version, --help, loopback download)
+        env:
+          EXPECTED_VERSION: ${{ needs.resolve.outputs.version }}
+          ASSET: ${{ matrix.asset }}
+        run: |
+          set -eu
+          bin="$PWD/dist/$ASSET"
+          actual=$("$bin" --version)
+          if [ "$actual" != "$EXPECTED_VERSION" ]; then
+            echo "$ASSET --version printed '$actual', expected '$EXPECTED_VERSION'" >&2
+            exit 1
+          fi
+          test "$("$bin" -v)" = "$EXPECTED_VERSION"
+          "$bin" --help | grep -q 'Usage:'
+          work=$(mktemp -d)
+          printf 'hello blood release\n' > "$work/hello.txt"
+          (cd "$work" && exec "$bin" hello.txt -t 30s -p 18080 --host 127.0.0.1 > out.txt 2>&1) &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          url=""
+          for i in $(seq 1 40); do
+            if [ -s "$work/out.txt" ]; then
+              url=$(grep -oE 'http://127\.0\.0\.1:18080/[a-z0-9-]+' "$work/out.txt" | head -n 1 || true)
+            fi
+            if [ -n "$url" ]; then
+              break
+            fi
+            sleep 0.5
+          done
+          if [ -z "$url" ]; then
+            echo "no share URL printed; server output was:" >&2
+            cat "$work/out.txt" >&2 || true
+            exit 1
+          fi
+          curl -fsS "$url" | grep -q 'hello.txt'
+          curl -fsS "$url?download=1" -o "$work/got.txt"
+          cmp "$work/hello.txt" "$work/got.txt"
+          echo "smoke ok: $ASSET --version=$actual, loopback download verified at $url"
+
+      - name: Setup Bun for contract tests (generic build)
+        if: matrix.contract
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Contract tests against the generic build
+        if: matrix.contract
+        env:
+          ASSET: ${{ matrix.asset }}
+        run: DROP_BIN="$PWD/dist/$ASSET" bun test tests/contract/cli.test.ts tests/contract/download.test.ts tests/contract/folder.test.ts tests/contract/lifecycle.test.ts tests/contract/receive.test.ts tests/contract/alias.test.ts
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+
+  package:
+    name: Package assets and checksums
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: |
+          set -eu
+          cp ../install.sh .
+          sha256sum drop-* > checksums.txt
+          cat checksums.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blood-release-assets
+          path: dist
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [resolve, package]
+    if: needs.resolve.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: blood-release-assets
+          path: assets
+      - name: Release notes (platform requirements)
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -eu
+          {
+            echo "**Blood build of Drop $VERSION** — native binary built with the pinned Blood v0.0.19 compiler (checksum-verified in CI). Blood is pre-alpha; see docs/blood-release.md for the release process."
+            echo
+            echo "## Platform requirements — read before installing"
+            echo
+            echo "- **macOS arm64** (\`drop-darwin-arm64\`): Apple silicon only. **Intel Macs are unsupported**: Blood v0.0.19 ships no macOS x86_64 compiler archive and this binary was not tested on Intel hardware. Oldest supported macOS: **not measured** (the Blood compiler archives require macOS 15+ on arm64; CI runs the current macOS)."
+            echo "- **Linux x64** (\`drop-linux-x64\`): built with \`BLOOD_CPU=generic\`, targeting baseline x86_64 without AVX2 (the default Blood target needs AVX2/BMI2). Verified under qemu with a no-AVX2 CPU model using an extracted qemu-user (see docs/blood-release.md for why this check is not a CI gate). Its performance delta vs the AVX2 build is not measured. Requires **glibc 2.36+** (the binary needs \`GLIBC_ABI_DT_RELR\`, measured in husseymarcos/drop#34; the previous Bun build needed only glibc 2.25+)."
+            echo "- **Linux arm64** (\`drop-linux-arm64\`): built and smoke-tested natively in CI. Needs an Armv8.2-A CPU with dot-product support (and LSE atomics), which is Blood's default arm64 target; older Armv8.0/8.1 cores without dot-product will not run it. Requires glibc 2.36+ as above (glibc floor measured on Linux x64 in #34)."
+          } > release-notes.md
+          cat release-notes.md
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          PRERELEASE: ${{ needs.resolve.outputs.prerelease }}
+        run: |
+          set -eu
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG already exists; refusing to overwrite it" >&2
+            exit 1
+          fi
+          lookup_err=$(mktemp)
+          parse_ref() { printf '%s' "$1" | python3 -c 'import json,sys; o=json.load(sys.stdin)["object"]; print(o["type"], o["sha"])'; }
+          if ref_json=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" 2>"$lookup_err"); then
+            ref_info=$(parse_ref "$ref_json")
+            ref_type=${ref_info%% *}
+            existing=${ref_info#* }
+            hops=0
+            while [ "$ref_type" = "tag" ] && [ "$hops" -lt 5 ]; do
+              hops=$((hops + 1))
+              ref_info=$(parse_ref "$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$existing")")
+              ref_type=${ref_info%% *}
+              existing=${ref_info#* }
+            done
+            if [ "$ref_type" != "commit" ]; then
+              echo "tag $TAG does not resolve to a commit (still $ref_type after $hops dereferences)" >&2
+              exit 1
+            fi
+          elif grep -q "HTTP 404" "$lookup_err"; then
+            existing=""
+          else
+            echo "tag lookup for $TAG failed:" >&2
+            cat "$lookup_err" >&2
+            exit 1
+          fi
+          if [ -n "$existing" ] && [ "$existing" != "$GITHUB_SHA" ]; then
+            echo "tag $TAG points at $existing, not the built commit $GITHUB_SHA" >&2
+            exit 1
+          fi
+          if [ -z "$existing" ]; then
+            git push origin "$GITHUB_SHA:refs/tags/$TAG"
+          fi
+          args=(--title "$TAG" --notes-file release-notes.md --generate-notes --verify-tag)
+          if [ "$PRERELEASE" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$TAG" assets/drop-* assets/checksums.txt assets/install.sh "${args[@]}"

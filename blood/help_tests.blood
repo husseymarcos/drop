@@ -1,0 +1,10 @@
+namespace drop.help
+
+test "help text is the reference text" {
+    assert TEXT.len() == 1054
+    assert TEXT.starts_with("\nDrop - share a file over your Wi-Fi with a link and a QR code\n")
+    assert TEXT.ends_with("  drop receive -t 10m --max-upload 2gb\n")
+    assert help_output() == "${TEXT}\n"
+    assert version_output() == "${drop.VERSION}\n"
+    assert error_output("Failed to parse arguments: X") == "Failed to parse arguments: X\n\nRun with -h or --help for usage information.\n"
+}

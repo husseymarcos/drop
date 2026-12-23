@@ -1,0 +1,1 @@
+{"allow": ["large_copy_struct", "unmarked_copy", "while_push_grow", "manual_for_else", "unused_fails", "eager_front_compact"]}

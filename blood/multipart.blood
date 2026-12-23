@@ -1,0 +1,1021 @@
+namespace drop.multipart
+
+@derive(Copy, Eq)
+pub enum MultipartError { Malformed, TooLarge }
+
+@derive(Copy, Eq)
+pub struct Limits {
+    pub max_total_bytes: u64,
+    pub max_parts: u64,
+    pub max_header_bytes: u64,
+}
+
+pub fn Limits.default() -> Limits {
+    Limits { max_total_bytes: 1073741824, max_parts: 10000, max_header_bytes: 16384 }
+}
+
+@derive(Eq)
+pub struct Part {
+    pub name: str,
+    pub filename: Option<str>,
+    pub content_type: str,
+    pub body: Vec<u8>,
+}
+
+@derive(Copy, Eq)
+enum State { Preamble, Headers, Body, Tail, Done }
+
+@derive(Copy, Eq)
+enum Class { NeedMore, Junk, Next(u64), Close(u64) }
+
+@derive(Copy, Eq)
+enum TailProg { Start, Dash, ClosePad, Pad, CR, CloseCR }
+
+@derive(Copy, Eq)
+enum Scan { More(TailProg), Junk, Next(u64), Close(u64) }
+
+pub struct Parser {
+    priv needle: Vec<u8>,
+    priv dash_boundary: Vec<u8>,
+    priv limits: Limits,
+    priv total: u64,
+    priv parts_started: u64,
+    priv state: State,
+    priv at_zero: bool,
+    priv inbox: std.bytes.Bytes,
+    priv inbox_scan: u64,
+    priv cur_name: str,
+    priv cur_filename: Option<str>,
+    priv cur_ctype: str,
+    priv cur_body: std.bytes.Bytes,
+    priv body_scan: u64,
+    priv prog: TailProg,
+    priv tail_from_body: bool,
+    priv needle_start: u64,
+}
+
+pub fn Parser.new(content_type: str, limits: Limits) -> Parser fails { MultipartError } {
+    let boundary = parse_boundary(content_type)?
+    let needle_b = std.bytes.Bytes.new()
+    needle_b.push_bytes(b"\r\n--")
+    needle_b.push_bytes(boundary)
+    let needle = std.bytes.Bytes.into_vec(move needle_b)
+    let dash_b = std.bytes.Bytes.new()
+    dash_b.push_bytes(b"--")
+    dash_b.push_bytes(boundary)
+    let dash_boundary = std.bytes.Bytes.into_vec(move dash_b)
+    Parser {
+        needle,
+        dash_boundary,
+        limits,
+        total: 0,
+        parts_started: 0,
+        state: .Preamble,
+        at_zero: true,
+        inbox: std.bytes.Bytes.new(),
+        inbox_scan: 0,
+        cur_name: "",
+        cur_filename: .None,
+        cur_ctype: "",
+        cur_body: std.bytes.Bytes.new(),
+        body_scan: 0,
+        prog: .Start,
+        tail_from_body: false,
+        needle_start: 0,
+    }
+}
+
+pub fn Parser.feed(mut p: Parser, chunk: [u8]) -> Vec<Part> fails { MultipartError } {
+    if chunk.len() > p.limits.max_total_bytes - p.total {
+        fail .TooLarge
+    }
+    p.total += chunk.len()
+    let out: Vec<Part> = []
+    let pos: u64 = 0
+    let more = true
+    while more {
+        if p.state is .Preamble {
+            more = step_preamble(mut p, chunk, mut pos)?
+        } else if p.state is .Headers {
+            more = step_headers(mut p, chunk, mut pos)?
+        } else if p.state is .Body {
+            more = step_body(mut p, chunk, mut pos, mut out)?
+        } else if p.state is .Tail {
+            more = step_tail(mut p, chunk, mut pos, mut out)?
+        } else {
+            pos = chunk.len()
+            more = false
+        }
+    }
+    out
+}
+
+/// Whether the part currently being read is a file part (`file` with a
+/// filename), so callers can enforce caps on file bytes mid-stream.
+pub fn Parser.current_is_file(p: Parser) -> bool {
+    p.cur_name == "file" && p.cur_filename is .Some(_)
+}
+
+/// Confirmed payload bytes of the current part received so far: in a
+/// part body, everything except a trailing fragment that could still
+/// turn out to be the boundary needle; in the tail state, the bytes
+/// before the needle that ends the part. Zero outside a part body, so
+/// an exactly-at-cap upload is never refused for boundary bytes.
+pub fn Parser.current_body_len(p: Parser) -> u64 {
+    if p.state is .Body {
+        confirmed_body_len(p)
+    } else if p.state is .Tail && p.tail_from_body {
+        p.needle_start
+    } else {
+        0
+    }
+}
+
+priv fn confirmed_body_len(p: Parser) -> u64 {
+    let total: u64 = p.cur_body.len()
+    let max_suffix: u64 = if p.needle.len() > 1 { p.needle.len() - 1 } else { 0 }
+    let cap: u64 = if total < max_suffix { total } else { max_suffix }
+    let k: u64 = cap
+    while k > 0 {
+        if suffix_is_prefix(p.cur_body.view_of(), total - k, p.needle.view_of(), k) {
+            return total - k
+        }
+        k -= 1
+    }
+    total
+}
+
+priv fn suffix_is_prefix(body: [u8], from: u64, needle: [u8], count: u64) -> bool {
+    let i: u64 = 0
+    while i < count {
+        if body[from + i] != needle[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn Parser.finish(mut p: Parser) -> Vec<Part> fails { MultipartError } {
+    let out: Vec<Part> = []
+    if p.state is .Done {
+        return out
+    }
+    if p.state is .Tail {
+        let verdict = scan_tail(p.prog, p.cur_body.view_range(0, 0), true)
+        if verdict is .Close(_) {
+            if p.tail_from_body {
+                out.push(emit_part(mut p))
+            }
+            p.inbox = std.bytes.Bytes.new()
+            p.state = .Done
+            return out
+        }
+    }
+    fail .Malformed
+}
+
+pub fn parse_parts(content_type: str, body: [u8], limits: Limits) -> Vec<Part> fails { MultipartError } {
+    let p = Parser.new(content_type, limits)?
+    let out = p.feed(body)?
+    let rest = p.finish()?
+    for part in move rest {
+        out.push(part)
+    }
+    out
+}
+
+priv fn emit_part(mut p: Parser) -> Part {
+    p.cur_body.truncate(p.needle_start)
+    let name = std.mem.take(mut p.cur_name)
+    let filename = std.mem.take(mut p.cur_filename)
+    let content_type = std.mem.take(mut p.cur_ctype)
+    let body_b = std.mem.take(mut p.cur_body)
+    let body = std.bytes.Bytes.into_vec(move body_b)
+    Part { name, filename, content_type, body }
+}
+
+priv fn release_inbox(mut p: Parser) {
+    p.inbox = std.bytes.Bytes.new()
+    p.inbox_scan = 0
+}
+
+priv fn is_pad(c: u8) -> bool {
+    c == 32 || c == 9
+}
+
+priv fn cat_byte(head: [u8], seg: [u8], k: u64) -> u8 {
+    if k < head.len() {
+        head[k]
+    } else {
+        seg[k - head.len()]
+    }
+}
+
+priv fn classify2(head: [u8], seg: [u8], eof: bool) -> Class {
+    let n = head.len() + seg.len()
+    if n == 0 {
+        return if eof { .Junk } else { .NeedMore }
+    }
+    let b0 = cat_byte(head, seg, 0)
+    if b0 == 45 {
+        if n == 1 {
+            return if eof { .Junk } else { .NeedMore }
+        }
+        if cat_byte(head, seg, 1) != 45 {
+            return .Junk
+        }
+        let j: u64 = 2
+        while j < n && is_pad(cat_byte(head, seg, j)) {
+            j += 1
+        }
+        if j == n {
+            return if eof { .Close(n) } else { .NeedMore }
+        }
+        if cat_byte(head, seg, j) == 13 {
+            if j + 1 == n {
+                return if eof { .Junk } else { .NeedMore }
+            }
+            if cat_byte(head, seg, j + 1) == 10 {
+                return .Close(j + 2)
+            }
+            return .Junk
+        }
+        return .Junk
+    }
+    if is_pad(b0) || b0 == 13 {
+        let j: u64 = 0
+        while j < n && is_pad(cat_byte(head, seg, j)) {
+            j += 1
+        }
+        if j == n {
+            return if eof { .Junk } else { .NeedMore }
+        }
+        if cat_byte(head, seg, j) == 13 {
+            if j + 1 == n {
+                return if eof { .Junk } else { .NeedMore }
+            }
+            if cat_byte(head, seg, j + 1) == 10 {
+                return .Next(j + 2)
+            }
+            return .Junk
+        }
+        return .Junk
+    }
+    .Junk
+}
+
+priv fn start_part(mut p: Parser) fails { MultipartError } {
+    if p.parts_started >= p.limits.max_parts {
+        fail .TooLarge
+    }
+    p.parts_started += 1
+}
+
+priv fn step_preamble(mut p: Parser, chunk: [u8], mut pos: u64) -> bool fails { MultipartError } {
+    if p.at_zero {
+        let avail = p.inbox.len() + (chunk.len() - pos)
+        if avail < p.dash_boundary.len() {
+            let ok = true
+            let k: u64 = 0
+            while k < avail {
+                let c = if k < p.inbox.len() { p.inbox.byte(k) } else { chunk[pos + (k - p.inbox.len())] }
+                if c != p.dash_boundary[k] {
+                    ok = false
+                }
+                k += 1
+            }
+            if ok {
+                p.inbox.push_bytes(chunk[pos..chunk.len()])
+                pos = chunk.len()
+                return false
+            }
+            p.at_zero = false
+        } else {
+            let ok = true
+            let k: u64 = 0
+            while k < p.dash_boundary.len() {
+                let c = if k < p.inbox.len() { p.inbox.byte(k) } else { chunk[pos + (k - p.inbox.len())] }
+                if c != p.dash_boundary[k] {
+                    ok = false
+                }
+                k += 1
+            }
+            if ok {
+                let head_from = if p.inbox.len() > p.dash_boundary.len() { p.dash_boundary.len() } else { p.inbox.len() }
+                let seg_from = if p.inbox.len() < p.dash_boundary.len() {
+                    pos + (p.dash_boundary.len() - p.inbox.len())
+                } else {
+                    pos
+                }
+                let verdict = classify2(
+                    p.inbox.view_range(head_from, p.inbox.len()),
+                    chunk[seg_from..chunk.len()],
+                    false,
+                )
+                match verdict {
+                    .NeedMore => {
+                        if p.inbox.is_empty() {
+                            retain_tail_bytes(mut p, chunk[pos + 1..chunk.len()])
+                        } else {
+                            p.inbox.consume(1)
+                            retain_tail_bytes(mut p, chunk[pos..chunk.len()])
+                        }
+                        p.prog = prog_of(chunk[seg_from..chunk.len()])
+                        p.tail_from_body = false
+                        p.at_zero = false
+                        p.state = .Tail
+                        pos = chunk.len()
+                        return false
+                    }
+                    .Junk => {
+                        p.at_zero = false
+                        p.inbox_scan = 1
+                        return true
+                    }
+                    .Next(total) => {
+                        start_part(mut p)?
+                        let head_len = p.inbox.len() - head_from
+                        let seg_used = if total > head_len { total - head_len } else { 0 }
+                        pos = seg_from + seg_used
+                        release_inbox(mut p)
+                        p.at_zero = false
+                        p.state = .Headers
+                        return true
+                    }
+                    .Close(_) => {
+                        release_inbox(mut p)
+                        p.at_zero = false
+                        p.state = .Done
+                        pos = chunk.len()
+                        return false
+                    }
+                }
+            }
+            p.at_zero = false
+        }
+    }
+    if pos < chunk.len() && p.inbox_scan < p.inbox.len() {
+        let resident_from = p.inbox_scan
+        let resident_len = p.inbox.len() - resident_from
+        let head_take = if pos + p.needle.len() < chunk.len() { p.needle.len() } else { chunk.len() - pos }
+        let window = std.bytes.Bytes.new()
+        window.push_bytes(p.inbox.view_range(resident_from, p.inbox.len()))
+        window.push_bytes(chunk[pos..pos + head_take])
+        let w = std.bytes.find(window.view_of(), 0, window.len(), p.needle)
+        if w < resident_len {
+            let needle_start = resident_from + w
+            let verdict = classify2(
+                window.view_range(w + p.needle.len(), window.len()),
+                chunk[pos + head_take..chunk.len()],
+                false,
+            )
+            match verdict {
+                .NeedMore => {
+                    p.inbox.consume(needle_start + 1)
+                    retain_tail_bytes(mut p, chunk[pos..chunk.len()])
+                    p.prog = prog_of2(window.view_range(w + p.needle.len(), window.len()), chunk[pos + head_take..chunk.len()])
+                    p.tail_from_body = false
+                    p.state = .Tail
+                    pos = chunk.len()
+                    return false
+                }
+                .Junk => {
+                    p.inbox_scan = needle_start + 1
+                    return true
+                }
+                .Next(total) => {
+                    start_part(mut p)?
+                    let line_end = needle_start + p.needle.len() + total
+                    if line_end > p.inbox.len() {
+                        pos += line_end - p.inbox.len()
+                    }
+                    let dropn = if line_end < p.inbox.len() { line_end } else { p.inbox.len() }
+                    if dropn > 0 {
+                        p.inbox.consume(dropn)
+                    }
+                    p.inbox_scan = 0
+                    p.state = .Headers
+                    return true
+                }
+                .Close(_) => {
+                    release_inbox(mut p)
+                    p.state = .Done
+                    pos = chunk.len()
+                    return false
+                }
+            }
+        }
+    }
+    let idx = std.bytes.find(chunk, pos, chunk.len(), p.needle)
+    if idx < chunk.len() {
+        let verdict = classify2(chunk[idx..idx], chunk[idx + p.needle.len()..chunk.len()], false)
+        match verdict {
+            .NeedMore => {
+                release_inbox(mut p)
+                retain_tail_bytes(mut p, chunk[idx + 1..chunk.len()])
+                p.prog = prog_of(chunk[idx + p.needle.len()..chunk.len()])
+                p.tail_from_body = false
+                p.state = .Tail
+                pos = chunk.len()
+                return false
+            }
+            .Junk => {
+                pos = idx + 1
+                return true
+            }
+            .Next(total) => {
+                start_part(mut p)?
+                pos = idx + p.needle.len() + total
+                release_inbox(mut p)
+                p.state = .Headers
+                return true
+            }
+            .Close(_) => {
+                release_inbox(mut p)
+                p.state = .Done
+                pos = chunk.len()
+                return false
+            }
+        }
+    }
+    let keep = p.needle.len() - 1
+    let rem = chunk.len() - pos
+    if p.inbox.len() + rem <= keep {
+        p.inbox.push_bytes(chunk[pos..chunk.len()])
+        p.inbox_scan = 0
+        pos = chunk.len()
+        return false
+    }
+    let from_chunk = if rem < keep { rem } else { keep }
+    let keep_inbox = keep - from_chunk
+    p.inbox.consume(p.inbox.len() - keep_inbox)
+    p.inbox.push_bytes(chunk[chunk.len() - from_chunk..chunk.len()])
+    p.inbox_scan = 0
+    pos = chunk.len()
+    false
+}
+
+priv fn step_headers(mut p: Parser, chunk: [u8], mut pos: u64) -> bool fails { MultipartError } {
+    if p.inbox.len() > 0 && pos < chunk.len() {
+        let suf_from = if p.inbox.len() >= 3 { p.inbox.len() - 3 } else { 0 }
+        let suf_len = p.inbox.len() - suf_from
+        let head_take = if pos + 3 < chunk.len() { 3 } else { chunk.len() - pos }
+        let window = std.bytes.Bytes.new()
+        window.push_bytes(p.inbox.view_range(suf_from, p.inbox.len()))
+        window.push_bytes(chunk[pos..pos + head_take])
+        let w = std.bytes.find(window.view_of(), 0, window.len(), b"\r\n\r\n")
+        if w < suf_len {
+            let s_abs = suf_from + w
+            if s_abs + 4 > p.limits.max_header_bytes {
+                fail .TooLarge
+            }
+            let need = s_abs + 4 - p.inbox.len()
+            let block = std.bytes.Bytes.new()
+            block.push_bytes(p.inbox.view_range(0, s_abs))
+            let (name, filename, ctype) = parse_headers(block.view_of())?
+            p.cur_name = name
+            p.cur_filename = filename
+            p.cur_ctype = ctype
+            pos += need
+            release_inbox(mut p)
+            p.body_scan = 0
+            p.state = .Body
+            return true
+        }
+    }
+    let idx = std.bytes.find(chunk, pos, chunk.len(), b"\r\n\r\n")
+    if idx < chunk.len() {
+        if p.inbox.len() + (idx - pos) + 4 > p.limits.max_header_bytes {
+            fail .TooLarge
+        }
+        let block = std.bytes.Bytes.new()
+        block.push_bytes(p.inbox.view_of())
+        block.push_bytes(chunk[pos..idx])
+        let (name, filename, ctype) = parse_headers(block.view_of())?
+        p.cur_name = name
+        p.cur_filename = filename
+        p.cur_ctype = ctype
+        pos = idx + 4
+        release_inbox(mut p)
+        p.body_scan = 0
+        p.state = .Body
+        return true
+    }
+    if p.inbox.len() + (chunk.len() - pos) > p.limits.max_header_bytes {
+        fail .TooLarge
+    }
+    p.inbox.push_bytes(chunk[pos..chunk.len()])
+    pos = chunk.len()
+    false
+}
+
+priv fn step_body(mut p: Parser, chunk: [u8], mut pos: u64, mut out: Vec<Part>) -> bool fails { MultipartError } {
+    if pos < chunk.len() && !p.cur_body.is_empty() {
+        let keep_back = p.needle.len() - 1
+        let tail_start = if p.cur_body.len() >= keep_back { p.cur_body.len() - keep_back } else { 0 }
+        let lo = if p.body_scan > tail_start { p.body_scan } else { tail_start }
+        if lo < p.cur_body.len() {
+            let suf_len = p.cur_body.len() - lo
+            let head_take = if pos + p.needle.len() < chunk.len() { p.needle.len() } else { chunk.len() - pos }
+            let window = std.bytes.Bytes.new()
+            window.push_bytes(p.cur_body.view_range(lo, p.cur_body.len()))
+            window.push_bytes(chunk[pos..pos + head_take])
+            let w = std.bytes.find(window.view_of(), 0, window.len(), p.needle)
+            if w < suf_len {
+                let needle_start = lo + w
+                let rel = needle_start + p.needle.len() - p.cur_body.len()
+                let verdict = classify2(chunk[pos + rel..pos + rel], chunk[pos + rel..chunk.len()], false)
+                match verdict {
+                    .NeedMore => {
+                        p.cur_body.push_bytes(chunk[pos..chunk.len()])
+                        p.needle_start = needle_start
+                        p.prog = prog_of(chunk[pos + rel..chunk.len()])
+                        p.tail_from_body = true
+                        p.state = .Tail
+                        pos = chunk.len()
+                        return false
+                    }
+                    .Junk => {
+                        p.cur_body.push_bytes(chunk[pos..pos + rel])
+                        pos += rel
+                        p.body_scan = needle_start + 1
+                        return true
+                    }
+                    .Next(total) => {
+                        start_part(mut p)?
+                        p.needle_start = needle_start
+                        out.push(emit_part(mut p))
+                        pos += rel + total
+                        p.state = .Headers
+                        return true
+                    }
+                    .Close(_) => {
+                        p.needle_start = needle_start
+                        out.push(emit_part(mut p))
+                        p.state = .Done
+                        pos = chunk.len()
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    let idx = std.bytes.find(chunk, pos, chunk.len(), p.needle)
+    if idx < chunk.len() {
+        let verdict = classify2(chunk[idx..idx], chunk[idx + p.needle.len()..chunk.len()], false)
+        match verdict {
+            .NeedMore => {
+                let ns = p.cur_body.len() + (idx - pos)
+                p.cur_body.push_bytes(chunk[pos..chunk.len()])
+                p.needle_start = ns
+                p.prog = prog_of(chunk[idx + p.needle.len()..chunk.len()])
+                p.tail_from_body = true
+                p.state = .Tail
+                pos = chunk.len()
+                return false
+            }
+            .Junk => {
+                p.cur_body.push_bytes(chunk[pos..idx + p.needle.len()])
+                p.body_scan = p.cur_body.len() - p.needle.len() + 1
+                pos = idx + p.needle.len()
+                return true
+            }
+            .Next(total) => {
+                p.cur_body.push_bytes(chunk[pos..idx])
+                p.needle_start = p.cur_body.len()
+                start_part(mut p)?
+                out.push(emit_part(mut p))
+                pos = idx + p.needle.len() + total
+                p.state = .Headers
+                return true
+            }
+            .Close(_) => {
+                p.cur_body.push_bytes(chunk[pos..idx])
+                p.needle_start = p.cur_body.len()
+                out.push(emit_part(mut p))
+                p.state = .Done
+                pos = chunk.len()
+                return false
+            }
+        }
+    }
+    p.cur_body.push_bytes(chunk[pos..chunk.len()])
+    if p.cur_body.len() >= p.needle.len() {
+        let cand = p.cur_body.len() - (p.needle.len() - 1)
+        if cand > p.body_scan {
+            p.body_scan = cand
+        }
+    }
+    pos = chunk.len()
+    false
+}
+
+priv fn scan_tail(prog: TailProg, seg: [u8], eof: bool) -> Scan {
+    let st = prog
+    let i: u64 = 0
+    while i < seg.len() {
+        let c = seg[i]
+        if st is .Start {
+            if c == 45 {
+                st = .Dash
+            } else if is_pad(c) {
+                st = .Pad
+            } else if c == 13 {
+                st = .CR
+            } else {
+                return .Junk
+            }
+        } else if st is .Dash {
+            if c == 45 {
+                st = .ClosePad
+            } else {
+                return .Junk
+            }
+        } else if st is .ClosePad {
+            if !is_pad(c) && c != 13 {
+                return .Junk
+            }
+            if c == 13 {
+                st = .CloseCR
+            }
+        } else if st is .Pad {
+            if !is_pad(c) && c != 13 {
+                return .Junk
+            }
+            if c == 13 {
+                st = .CR
+            }
+        } else if st is .CR {
+            if c == 10 {
+                return .Next(i + 1)
+            }
+            return .Junk
+        } else {
+            if c == 10 {
+                return .Close(i + 1)
+            }
+            return .Junk
+        }
+        i += 1
+    }
+    if eof {
+        if st is .ClosePad {
+            return .Close(seg.len())
+        }
+        return .Junk
+    }
+    .More(st)
+}
+
+priv fn prog_of(tail: [u8]) -> TailProg {
+    match scan_tail(.Start, tail, false) {
+        .More(pr) => pr,
+        _ => .Start,
+    }
+}
+
+priv fn prog_of2(a: [u8], b: [u8]) -> TailProg {
+    match scan_tail(.Start, a, false) {
+        .More(p1) => match scan_tail(p1, b, false) {
+            .More(p2) => p2,
+            _ => .Start,
+        },
+        _ => .Start,
+    }
+}
+
+priv fn retain_tail_bytes(mut p: Parser, src: [u8]) {
+    let keep = p.needle.len() - 1
+    let from_src = if src.len() < keep { src.len() } else { keep }
+    let want_inbox = keep - from_src
+    if p.inbox.len() > want_inbox {
+        p.inbox.consume(p.inbox.len() - want_inbox)
+    }
+    p.inbox.push_bytes(src[src.len() - from_src..src.len()])
+}
+
+priv fn step_tail(mut p: Parser, chunk: [u8], mut pos: u64, mut out: Vec<Part>) -> bool fails { MultipartError } {
+    match scan_tail(p.prog, chunk[pos..chunk.len()], false) {
+        .More(pr) => {
+            p.prog = pr
+            if p.tail_from_body {
+                p.cur_body.push_bytes(chunk[pos..chunk.len()])
+            } else {
+                retain_tail_bytes(mut p, chunk[pos..chunk.len()])
+            }
+            pos = chunk.len()
+            false
+        }
+        .Junk => {
+            if p.tail_from_body {
+                p.state = .Body
+                p.body_scan = p.needle_start + 1
+            } else {
+                p.state = .Preamble
+                p.inbox_scan = 0
+            }
+            true
+        }
+        .Next(used) => {
+            start_part(mut p)?
+            if p.tail_from_body {
+                out.push(emit_part(mut p))
+            } else {
+                release_inbox(mut p)
+            }
+            pos += used
+            p.state = .Headers
+            true
+        }
+        .Close(_) => {
+            if p.tail_from_body {
+                out.push(emit_part(mut p))
+            }
+            release_inbox(mut p)
+            p.state = .Done
+            pos = chunk.len()
+            false
+        }
+    }
+}
+
+priv fn lower_byte(c: u8) -> u8 {
+    if c >= 65 && c <= 90 { c + 32 } else { c }
+}
+
+priv fn eq_lower(d: [u8], word: [u8]) -> bool {
+    if d.len() != word.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < d.len() {
+        if lower_byte(d[i]) != word[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn trim_span(d: [u8], span: (u64, u64)) -> (u64, u64) {
+    let lo = span.0
+    let hi = span.1
+    while lo < hi && is_pad(d[lo]) {
+        lo += 1
+    }
+    while hi > lo && is_pad(d[hi - 1]) {
+        hi -= 1
+    }
+    (lo, hi)
+}
+
+priv fn split_semicolons(d: [u8], escapes: bool) -> Vec<(u64, u64)> {
+    let spans: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let in_q = false
+    let esc = false
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        if esc {
+            esc = false
+        } else if in_q && escapes && c == 92 {
+            esc = true
+        } else if c == 34 {
+            in_q = !in_q
+        } else if c == 59 && !in_q {
+            spans.push((start, i))
+            start = i + 1
+        }
+        i += 1
+    }
+    spans.push((start, d.len()))
+    spans
+}
+
+priv fn unquote_into(d: [u8], span: (u64, u64), mut out: std.bytes.Bytes, escapes: bool) fails { MultipartError } {
+    let t = trim_span(d, span)
+    let lo = t.0
+    let hi = t.1
+    if lo == hi {
+        return
+    }
+    if d[lo] != 34 {
+        out.push_bytes(d[lo..hi])
+        return
+    }
+    let i = lo + 1
+    loop {
+        if i >= hi {
+            fail .Malformed
+        }
+        let c = d[i]
+        if c == 34 {
+            if i != hi - 1 {
+                fail .Malformed
+            }
+            return
+        }
+        if escapes && c == 92 {
+            if i + 1 >= hi {
+                fail .Malformed
+            }
+            out.push_byte(d[i + 1])
+            i += 2
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+}
+
+priv fn param_bytes(d: [u8], spans: [(u64, u64)], key: [u8], escapes: bool) -> Option<std.bytes.Bytes> fails { MultipartError } {
+    let s: u64 = 1
+    while s < spans.len() {
+        let span = spans[s]
+        let eq: u64 = span.0
+        let found = false
+        while eq < span.1 {
+            if d[eq] == 61 {
+                found = true
+                break
+            }
+            eq += 1
+        }
+        if found {
+            let k = trim_span(d, (span.0, eq))
+            if eq_lower(d[k.0..k.1], key) {
+                let out = std.bytes.Bytes.new()
+                unquote_into(d, (eq + 1, span.1), mut out, escapes)?
+                return .Some(out)
+            }
+        }
+        s += 1
+    }
+    .None
+}
+
+priv fn hex_val(c: u8) -> Option<u64> {
+    if c >= 48 && c <= 57 {
+        .Some(c.to_u64() - 48)
+    } else if c >= 65 && c <= 70 {
+        .Some(c.to_u64() - 55)
+    } else if c >= 97 && c <= 102 {
+        .Some(c.to_u64() - 87)
+    } else {
+        .None
+    }
+}
+
+/// Decodes only the percent-escapes browsers emit for quote, CR and LF
+/// inside quoted filename parameters. Intentional difference from the
+/// Bun reference, which preserves a literal `%22` in filenames: decoded
+/// names match what the uploading browser meant (see #27 tests).
+priv fn pct_unescape(s: str) -> str {
+    let d = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() {
+        let replaced = false
+        if d[i] == 37 && i + 2 < d.len() {
+            let h1 = hex_val(d[i + 1])
+            let h2 = hex_val(d[i + 2])
+            if h1 is .Some(a) && h2 is .Some(b) {
+                let v = a * 16 + b
+                if v == 34 || v == 13 || v == 10 {
+                    out.push_byte(v.to_u8())
+                    i += 3
+                    replaced = true
+                }
+            }
+        }
+        if !replaced {
+            out.push_byte(d[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_bchar(c: u8) -> bool {
+    if c >= 48 && c <= 57 {
+        return true
+    }
+    if c >= 65 && c <= 90 {
+        return true
+    }
+    if c >= 97 && c <= 122 {
+        return true
+    }
+    c == 39 || c == 40 || c == 41 || c == 43 || c == 44 || c == 45 || c == 46 || c == 47 || c == 58 || c == 61 || c == 63 || c == 95 || c == 32
+}
+
+priv fn validate_boundary(b: [u8]) fails { MultipartError } {
+    let n = b.len()
+    if n == 0 || n > 70 {
+        fail .Malformed
+    }
+    if b[n - 1] == 32 {
+        fail .Malformed
+    }
+    let i: u64 = 0
+    while i < n {
+        if !is_bchar(b[i]) {
+            fail .Malformed
+        }
+        i += 1
+    }
+}
+
+priv fn parse_boundary(content_type: str) -> Vec<u8> fails { MultipartError } {
+    let d = std.bytes.of_str(content_type)
+    let spans = split_semicolons(d, true)
+    let media = trim_span(d, spans[0])
+    if !eq_lower(d[media.0..media.1], b"multipart/form-data") {
+        fail .Malformed
+    }
+    let b = param_bytes(d, spans, b"boundary", true)?
+    let .Some(found) = b else { fail .Malformed }
+    validate_boundary(found.view_of())?
+    std.bytes.Bytes.into_vec(move found)
+}
+
+priv fn parse_disposition(value: str) -> (str, Option<str>) fails { MultipartError } {
+    let d = std.bytes.of_str(value)
+    let spans = split_semicolons(d, false)
+    let media = trim_span(d, spans[0])
+    if !eq_lower(d[media.0..media.1], b"form-data") {
+        fail .Malformed
+    }
+    let name_b = param_bytes(d, spans, b"name", false)?
+    let .Some(name_found) = name_b else { fail .Malformed }
+    let name = pct_unescape(std.text.from_utf8_lossy(name_found.view_of()))
+    let file_b = param_bytes(d, spans, b"filename", false)?
+    let filename: Option<str> = match file_b {
+        .Some(f) => Option.Some(pct_unescape(std.text.from_utf8_lossy(f.view_of()))),
+        .None => Option.None,
+    }
+    (name, filename)
+}
+
+priv fn parse_headers(block: [u8]) -> (str, Option<str>, str) fails { MultipartError } {
+    if block.is_empty() {
+        fail .Malformed
+    }
+    let disposition: Option<str> = .None
+    let ctype: Option<str> = .None
+    let pos: u64 = 0
+    loop {
+        let eol = std.bytes.find(block, pos, block.len(), b"\r\n")
+        let line = block[pos..eol]
+        if line.is_empty() {
+            fail .Malformed
+        }
+        let first = line[0]
+        if is_pad(first) {
+            fail .Malformed
+        }
+        let colon: u64 = 0
+        let has_colon = false
+        while colon < line.len() {
+            if line[colon] == 58 {
+                has_colon = true
+                break
+            }
+            colon += 1
+        }
+        if !has_colon {
+            fail .Malformed
+        }
+        let name_end = colon
+        while name_end > 0 && is_pad(line[name_end - 1]) {
+            name_end -= 1
+        }
+        if name_end == 0 {
+            fail .Malformed
+        }
+        let k: u64 = 0
+        while k < name_end {
+            if is_pad(line[k]) {
+                fail .Malformed
+            }
+            k += 1
+        }
+        let t = trim_span(line, (colon + 1, line.len()))
+        let vbytes = line[t.0..t.1]
+        if ctype is .None && eq_lower(line[0..name_end], b"content-type") {
+            ctype = .Some(std.text.from_utf8_lossy(vbytes))
+        } else if disposition is .None && eq_lower(line[0..name_end], b"content-disposition") {
+            disposition = .Some(std.text.from_utf8_lossy(vbytes))
+        }
+        if eol == block.len() {
+            break
+        }
+        pos = eol + 2
+    }
+    let .Some(disp) = disposition else { fail .Malformed }
+    let (name, filename) = parse_disposition(disp)?
+    let ctype_str = if ctype is .Some(v) { v.clone() } else { "" }
+    (name, filename, ctype_str)
+}

@@ -1,0 +1,170 @@
+namespace drop
+
+priv fn named_content(file_name: str, text: str) -> DropContent {
+    DropContent {
+        file_name: file_name.clone(),
+        mime_type: "text/plain",
+        size: text.len(),
+        source: .BytesNear { bytes: std.bytes.of_str(text) },
+    }
+}
+
+priv fn page_of(move outcome: ShowOutcome) -> PageResponse {
+    match outcome {
+        .Page(page) => page,
+        .Download(_) => PageResponse { status: 0, content_type: "", body: [], cache_control: false },
+    }
+}
+
+priv fn repeated_bytes(byte: u8, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _i in 0..count {
+        out.push(byte)
+    }
+    out
+}
+
+priv fn handler_body_text(resp: PageResponse) -> str fails { std.Malformed } {
+    let view = std.text.from_utf8_slice(resp.body.view_of())?
+    view.clone()
+}
+
+test "answers 410 once a known drop has expired" {
+    provide { std.sys.Clock.Test, drop.MovingRandom } {
+        let ledger = DropLedger.new()?
+        let drop = ledger.create(named_content("a.txt", "alpha"), std.time.millis(5000), .None)?
+        let addr: DropAddress = drop.address.clone()
+        let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
+        errdefer { std.sync.Shared.release_mutex(move shared) }
+        std.sys.Clock.Test.advance(std.time.millis(5001))
+        assert page_of(show(shared, addr, false)).status == 410
+        assert page_of(show(shared, addr, true)).status == 410
+        assert page_of(show(shared, slug_address("never-existed"), true)).status == 404
+        std.sync.Shared.release_mutex(move shared)
+    }
+}
+
+test "shows the file name and size on the recipient page" {
+    provide { std.sys.Clock.Test, drop.MovingRandom } {
+        let ledger = DropLedger.new()?
+        let content = DropContent {
+            file_name: "notes.txt",
+            mime_type: "text/plain",
+            size: 2048,
+            source: .BytesNear { bytes: repeated_bytes(120u8, 2048) },
+        }
+        let drop = ledger.create(content, std.time.millis(60000), .None)?
+        let addr: DropAddress = drop.address.clone()
+        let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
+        errdefer { std.sync.Shared.release_mutex(move shared) }
+        let html = handler_body_text(page_of(show(shared, addr, false)))?
+        assert html.contains("notes.txt")
+        assert html.contains("2 KB")
+        std.sync.Shared.release_mutex(move shared)
+    }
+}
+
+test "escapes html in file names" {
+    provide { std.sys.Clock.Test, drop.MovingRandom } {
+        let ledger = DropLedger.new()?
+        let drop = ledger.create(named_content("<img src=x onerror=alert(1)>.txt", "x"), std.time.millis(60000), .None)?
+        let addr: DropAddress = drop.address.clone()
+        let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
+        errdefer { std.sync.Shared.release_mutex(move shared) }
+        let html = handler_body_text(page_of(show(shared, addr, false)))?
+        assert !html.contains("<img src=x")
+        assert html.contains("&lt;img src=x onerror=alert(1)&gt;.txt")
+        std.sync.Shared.release_mutex(move shared)
+    }
+}
+
+test "a folder download yields a tar plan with its exact size" {
+    provide { std.sys.Clock.Test, drop.MovingRandom } {
+        let ledger = DropLedger.new()?
+        let source_entries: Vec<TarEntry> = [TarEntry.memory("a.txt", std.bytes.of_str("alpha"))]
+        let for_size = source_entries.clone()
+        let tar_size: u64 = tar_archive_size(for_size, 0)?
+        let content = DropContent {
+            file_name: "folder.tar",
+            mime_type: "application/x-tar",
+            size: tar_size,
+            source: .FolderNear { entries: source_entries, modified_at: 0 },
+        }
+        let drop = ledger.create(content, std.time.millis(60000), .None)?
+        let addr: DropAddress = drop.address.clone()
+        let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
+        errdefer { std.sync.Shared.release_mutex(move shared) }
+        match show(shared, addr, true) {
+            .Download(plan) => {
+                assert plan.file_name == "folder.tar"
+                assert plan.mime_type == "application/x-tar"
+                assert plan.size == tar_size
+                assert plan.log_message == "Download started: folder.tar"
+                match plan.source {
+                    .FolderNear { entries, modified_at: _m } => assert entries.len() == 1,
+                    .FileNear { path: _p } => assert false,
+                    .BytesNear { bytes: _b } => assert false,
+                }
+            },
+            .Page(page) => assert page.status == 0,
+        }
+        std.sync.Shared.release_mutex(move shared)
+    }
+}
+
+test "a live download yields a plan and reports to the activity log" {
+    provide { std.sys.Clock.Test, drop.MovingRandom } {
+        let ledger = DropLedger.new()?
+        let drop = ledger.create(named_content("a.txt", "alpha"), std.time.millis(60000), .None)?
+        let addr: DropAddress = drop.address.clone()
+        let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
+        errdefer { std.sync.Shared.release_mutex(move shared) }
+        match show(shared, addr, true) {
+            .Download(plan) => {
+                assert plan.file_name == "a.txt"
+                assert plan.mime_type == "text/plain"
+                assert plan.size == 5
+                assert plan.log_message == "Download started: a.txt"
+                match plan.source {
+                    .BytesNear { bytes } => assert bytes.len() == 5 && bytes[0] == 97u8,
+                    .FileNear { path: _p } => assert false,
+                    .FolderNear { entries: _entries, modified_at: _modified_at } => assert false,
+                }
+            },
+            .Page(page) => assert page.status == 0,
+        }
+        match show(shared, addr, false) {
+            .Page(page) => assert page.status == 200,
+            .Download(_) => assert false,
+        }
+        std.sync.Shared.release_mutex(move shared)
+    }
+}
+
+test "sends a utf8 filename that phones keep intact" {
+    assert content_disposition("informe año.pdf") ==
+        "attachment; filename=\"informe a_o.pdf\"; filename*=UTF-8''informe%20a%C3%B1o.pdf"
+    assert download_head("informe año.pdf", "application/pdf", 1).contains("filename*=UTF-8''informe%20a%C3%B1o.pdf")
+    assert content_disposition("hello.txt") == "attachment; filename=\"hello.txt\"; filename*=UTF-8''hello.txt"
+    assert content_disposition("café.txt") == "attachment; filename=\"caf_.txt\"; filename*=UTF-8''caf%C3%A9.txt"
+    assert content_disposition("a \"b\".txt") == "attachment; filename=\"a _b_.txt\"; filename*=UTF-8''a%20%22b%22.txt"
+    assert content_disposition("あ.txt") == "attachment; filename=\"_.txt\"; filename*=UTF-8''%E3%81%82.txt"
+}
+
+test "astral characters fold to one underscore per utf16 code unit" {
+    assert content_disposition("a😀b.txt") ==
+        "attachment; filename=\"a__b.txt\"; filename*=UTF-8''a%F0%9F%98%80b.txt"
+}
+
+test "file names cannot inject headers" {
+    assert content_disposition("x\r\nInjected: evil.txt") ==
+        "attachment; filename=\"x__Injected: evil.txt\"; filename*=UTF-8''x%0D%0AInjected%3A%20evil.txt"
+    let head = download_head("x\r\nInjected: evil.txt", "text/plain", 1)
+    assert !head.contains("\r\nInjected:")
+    assert head.contains("%0D%0AInjected%3A")
+}
+
+test "download head exact" {
+    assert download_head("hello.txt", "text/plain", 5) ==
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=\"hello.txt\"; filename*=UTF-8''hello.txt\r\nContent-Length: 5\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+}

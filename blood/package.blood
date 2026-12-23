@@ -1,0 +1,16 @@
+Package {
+    name: "drop"
+    version: "1.2.0"
+    entry: "drop.main"
+    deps: [
+        Dep { name: "ifaddrs", allow_ffi: true },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "tar", source: .Blood },
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["getcwd", "drop_mdns_setup", "drop_mdns_prefix"]
+        common: Link {
+            c_sources: ["mdns_shim.c"]
+        }
+    } }
+}

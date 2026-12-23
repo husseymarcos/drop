@@ -1,0 +1,222 @@
+namespace drop
+
+priv fn up_part(name: str, move filename: Option<str>, content_type: str, text: str) -> drop.multipart.Part {
+    drop.multipart.Part { name: name.clone(), filename: filename, content_type: content_type.clone(), body: std.bytes.of_str(text) }
+}
+
+priv fn up_file(filename: str, content_type: str, text: str) -> drop.multipart.Part {
+    up_part("file", .Some(filename.clone()), content_type, text)
+}
+
+priv fn up_config(max_bytes: u64) -> UploadConfig {
+    UploadConfig { duration: std.time.millis(60000), max_bytes: max_bytes }
+}
+
+priv fn up_body_text(resp: PageResponse) -> str fails { std.Malformed } {
+    let view = std.text.from_utf8_slice(resp.body.view_of())?
+    view.clone()
+}
+
+priv fn up_json_string(body: str, key: str) -> str fails { std.Malformed } {
+    let needle: str = "\"$key\":\""
+    let at = try { body.find(needle)? } catch { NotFound { .. } => return "" }
+    let start = at + needle.len()
+    let out = std.bytes.Bytes.new()
+    let i: u64 = start
+    while i < body.len() {
+        let b = body.byte(i)
+        if b == 92 && i + 1 < body.len() {
+            out.push_byte(b)
+            out.push_byte(body.byte(i + 1))
+            i += 2
+            continue
+        }
+        if b == 34 {
+            break
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str()?
+}
+
+priv fn up_resolve(ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>, path: str) -> Option<Drop> needs { std.sys.Clock } {
+    if path.len() < 2 {
+        return .None
+    }
+    let slug: str = path[1..path.len()].clone()
+    ledger.with_mutex { l => DropLedger.resolve(l, .Slug { value: slug }) }
+}
+
+test "missing file when no file parts" {
+    provide { std.sys.Clock.Test, drop.MovingRandom } {
+        let ledger = DropLedger.new()?
+        let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
+        errdefer { std.sync.Shared.release_mutex(move shared) }
+        let empty = create_upload(shared, up_config(1048576), [])
+        assert empty.response.status == 400
+        assert up_body_text(empty.response)? == "Missing file"
+        assert empty.log_message is .None
+        let wrong = create_upload(shared, up_config(1048576), [up_part("other", .Some("up.txt"), "text/plain", "data")])
+        assert wrong.response.status == 400
+        let notfile = create_upload(shared, up_config(1048576), [up_part("file", .None, "", "text")])
+        assert notfile.response.status == 400
+        std.sync.Shared.release_mutex(move shared)
+    }
+}
+
+test "single file becomes one drop" {
+    provide { std.sys.Clock.Test, drop.MovingRandom } {
+        let ledger = DropLedger.new()?
+        let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
+        errdefer { std.sync.Shared.release_mutex(move shared) }
+        let result = create_upload(shared, up_config(1048576), [up_file("note.txt", "text/plain", "hello")])
+        assert result.response.status == 200
+        assert result.response.content_type == "application/json; charset=utf-8"
+        let body: str = up_body_text(result.response)?
+        assert up_json_string(body, "fileName")? == "note.txt"
+        assert up_json_string(body, "mimeType")? == "text/plain"
+        assert body.contains("\"fileSize\":5")
+        assert !up_json_string(body, "expiresAt")?.is_empty()
+        match up_resolve(shared, up_json_string(body, "path")?) {
+            .Some(drop) => {
+                assert drop.file_name == "note.txt"
+                assert drop.file_size == 5
+                match drop.content.source {
+                    .BytesNear { bytes } => assert bytes == std.bytes.of_str("hello"),
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+        assert result.log_message.clone() == .Some("Received note.txt (5 Bytes)")
+        assert result.path.clone() == .Some(up_json_string(body, "path")?)
+        std.sync.Shared.release_mutex(move shared)
+    }
+}
+
+test "archive drop for multiple files with directory name" {
+    provide { std.sys.Clock.Test, drop.MovingRandom } {
+        let ledger = DropLedger.new()?
+        let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
+        errdefer { std.sync.Shared.release_mutex(move shared) }
+        let parts: Vec<drop.multipart.Part> = [
+            up_file("pkg/a.txt", "text/plain", "a"),
+            up_file("pkg/b.txt", "text/plain", "b"),
+            up_part("directoryName", .None, "", "pkg"),
+        ]
+        let result = create_upload(shared, up_config(1048576), parts)
+        assert result.response.status == 200
+        let body: str = up_body_text(result.response)?
+        assert up_json_string(body, "fileName")? == "pkg.tar"
+        assert up_json_string(body, "mimeType")? == "application/x-tar"
+        match up_resolve(shared, up_json_string(body, "path")?) {
+            .Some(drop) => match drop.content.source {
+                .FolderNear { entries, modified_at: _m } => {
+                    assert entries.len() == 2
+                    assert entries[0].path == "pkg/a.txt" && entries[0].size == 1
+                    assert entries[1].path == "pkg/b.txt" && entries[1].size == 1
+                },
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        std.sync.Shared.release_mutex(move shared)
+    }
+}
+
+test "single mention of directory name still archives" {
+    provide { std.sys.Clock.Test, drop.MovingRandom } {
+        let ledger = DropLedger.new()?
+        let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
+        errdefer { std.sync.Shared.release_mutex(move shared) }
+        let parts: Vec<drop.multipart.Part> = [
+            up_file("solo.txt", "text/plain", "x"),
+            up_part("directoryName", .None, "", "  bundle  "),
+        ]
+        let result = create_upload(shared, up_config(1048576), parts)
+        assert result.response.status == 200
+        let body: str = up_body_text(result.response)?
+        assert up_json_string(body, "fileName")? == "bundle.tar"
+        std.sync.Shared.release_mutex(move shared)
+    }
+}
+
+test "archive name falls back to first path segment then directory" {
+    provide { std.sys.Clock.Test, drop.MovingRandom } {
+        let ledger = DropLedger.new()?
+        let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
+        errdefer { std.sync.Shared.release_mutex(move shared) }
+        let parts: Vec<drop.multipart.Part> = [
+            up_file("proj/a.txt", "text/plain", "a"),
+            up_file("proj/sub/b.txt", "text/plain", "b"),
+        ]
+        let result = create_upload(shared, up_config(1048576), parts)
+        assert result.response.status == 200
+        assert up_json_string(up_body_text(result.response)?, "fileName")? == "proj.tar"
+        let parts2: Vec<drop.multipart.Part> = [
+            up_file("/abs/a.txt", "text/plain", "a"),
+            up_file("/abs/b.txt", "text/plain", "b"),
+        ]
+        let result2 = create_upload(shared, up_config(1048576), parts2)
+        assert up_json_string(up_body_text(result2.response)?, "fileName")? == "directory.tar"
+        std.sync.Shared.release_mutex(move shared)
+    }
+}
+
+test "rejects when file sizes sum past the cap" {
+    provide { std.sys.Clock.Test, drop.MovingRandom } {
+        let ledger = DropLedger.new()?
+        let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
+        errdefer { std.sync.Shared.release_mutex(move shared) }
+        let parts: Vec<drop.multipart.Part> = [
+            up_file("a.txt", "text/plain", "0123456789"),
+            up_file("b.txt", "text/plain", "0123456789"),
+        ]
+        let result = create_upload(shared, up_config(15), parts)
+        assert result.response.status == 413
+        assert up_body_text(result.response)? == "Upload exceeds the 15 Bytes limit"
+        assert result.log_message is .None
+        std.sync.Shared.release_mutex(move shared)
+    }
+}
+
+test "malformed and too large responses match the reference" {
+    let bad = upload_malformed_response()
+    assert bad.status == 400
+    assert up_body_text(bad)? == "Malformed upload"
+    let big = upload_too_large_response(1073741824)
+    assert big.status == 413
+    assert up_body_text(big)? == "Upload exceeds the 1 GB limit"
+    let limits = upload_limits(1024)
+    assert limits.max_total_bytes == 1024 + 1048576
+}
+
+test "json fields escape names correctly" {
+    provide { std.sys.Clock.Test, drop.MovingRandom } {
+        let ledger = DropLedger.new()?
+        let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
+        errdefer { std.sync.Shared.release_mutex(move shared) }
+        let result = create_upload(shared, up_config(1048576), [up_file("a\"b\\c\nde.txt", "text/plain", "x")])
+        assert result.response.status == 200
+        let body: str = up_body_text(result.response)?
+        assert body.contains("\"fileName\":\"a\\\"b\\\\c\\nd\\u0001e.txt\"")
+        std.sync.Shared.release_mutex(move shared)
+    }
+}
+
+test "empty filename and missing type fall back" {
+    provide { std.sys.Clock.Test, drop.MovingRandom } {
+        let ledger = DropLedger.new()?
+        let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
+        errdefer { std.sync.Shared.release_mutex(move shared) }
+        let result = create_upload(shared, up_config(1048576), [up_file("", "", "x")])
+        assert result.response.status == 200
+        let body: str = up_body_text(result.response)?
+        assert up_json_string(body, "fileName")? == "upload"
+        assert up_json_string(body, "mimeType")? == "application/octet-stream"
+        let typed = create_upload(shared, up_config(1048576), [up_file("p.html", "text/html; charset=utf-8", "x")])
+        assert up_json_string(up_body_text(typed.response)?, "mimeType")? == "text/html"
+        std.sync.Shared.release_mutex(move shared)
+    }
+}

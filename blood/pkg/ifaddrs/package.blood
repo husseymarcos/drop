@@ -1,0 +1,9 @@
+Package {
+    name: "ifaddrs"
+    ffi: Ffi {
+        symbols: ["drop_ifaddrs_open", "drop_ifaddrs_step", "drop_ifaddrs_close"]
+        common: Link {
+            c_sources: ["ifaddrs_shim.c"]
+        }
+    }
+}

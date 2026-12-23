@@ -1,0 +1,241 @@
+namespace drop
+
+@derive(Copy)
+pub enum TemplateName { Root, Download, NotFound, Expired }
+
+pub struct TemplateContext {
+    filename: Option<str>
+    size: Option<str>
+    path: Option<str>
+    expires_at: Option<str>
+}
+
+pub struct Page {
+    bytes: Vec<u8>
+    content_type: str
+    status: u64
+}
+
+priv fn render_template(name: TemplateName, context: TemplateContext) -> str {
+    let filename: str = match context.filename {
+        .Some(value) => value,
+        .None => "",
+    }
+    let values = TemplateValues {
+        filename: escape_html(filename),
+        breakable_filename: breakable_name(filename),
+        name_class: if long_name(filename) { "is-long" } else { "" },
+        extension: extension_label(filename),
+        size: escape_html(match context.size {
+            .Some(value) => value,
+            .None => "",
+        }),
+        path: escape_html(match context.path {
+            .Some(value) => value,
+            .None => "",
+        }),
+        expires_at: escape_html(match context.expires_at {
+            .Some(value) => value,
+            .None => "",
+        }),
+    }
+    let template: str = match name {
+        .Root => ROOT_HTML,
+        .Download => DOWNLOAD_HTML,
+        .NotFound => NOT_FOUND_HTML,
+        .Expired => EXPIRED_HTML,
+    }
+    substitute(template, values)
+}
+
+priv fn html_page(html: str, status: u64) -> Page {
+    Page {
+        bytes: std.bytes.of_str(html),
+        content_type: "text/html; charset=utf-8",
+        status,
+    }
+}
+
+priv fn render_not_found() -> Page {
+    html_page(render_template(.NotFound, TemplateContext { filename: .None, size: .None, path: .None, expires_at: .None }), 404)
+}
+
+priv fn render_expired() -> Page {
+    html_page(render_template(.Expired, TemplateContext { filename: .None, size: .None, path: .None, expires_at: .None }), 410)
+}
+
+priv fn static_asset(path: str) -> Option<Page> {
+    match path {
+        "/_/fonts.css" => .Some(text_asset(FONTS_CSS, "text/css; charset=utf-8")),
+        "/_/ticket.css" => .Some(text_asset(TICKET_CSS, "text/css; charset=utf-8")),
+        "/_/countdown.js" => .Some(text_asset(COUNTDOWN_JS, "application/javascript; charset=utf-8")),
+        "/_/ticket.js" => .Some(text_asset(TICKET_JS, "application/javascript; charset=utf-8")),
+        "/_/upload.js" => .Some(text_asset(UPLOAD_JS, "application/javascript; charset=utf-8")),
+        "/_/favicon.svg" => .Some(text_asset(FAVICON_SVG, "image/svg+xml")),
+        "/_/fonts/figtree.woff2" => .Some(Page {
+            bytes: copy_font(FIGTREE_FONT),
+            content_type: "font/woff2",
+            status: 200,
+        }),
+        "/_/fonts/fredoka.woff2" => .Some(Page {
+            bytes: copy_font(FREDOKA_FONT),
+            content_type: "font/woff2",
+            status: 200,
+        }),
+        _ => .None,
+    }
+}
+
+struct TemplateValues {
+    filename: str
+    breakable_filename: str
+    name_class: str
+    extension: str
+    size: str
+    path: str
+    expires_at: str
+}
+
+priv fn text_asset(body: str, content_type: str) -> Page {
+    Page {
+        bytes: std.bytes.of_str(body),
+        content_type: content_type.clone(),
+        status: 200,
+    }
+}
+
+priv fn copy_font(font: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(font)
+    out
+}
+
+priv fn substitute(template: str, values: TemplateValues) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < template.len() {
+        let key_end: u64 = placeholder_end(template, i)
+        if key_end > 0 {
+            let key: view str = template[i + 2..key_end]
+            out.push_str(value_for(key, values))
+            i = key_end + 2
+        } else {
+            out.push_byte(template.byte(i))
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn placeholder_start(template: str, at: u64) -> bool {
+    at + 1 < template.len() && template.byte(at) == '{' && template.byte(at + 1) == '{'
+}
+
+priv fn placeholder_end(template: str, at: u64) -> u64 {
+    if !placeholder_start(template, at) {
+        return 0
+    }
+    let i: u64 = at + 2
+    while i < template.len() && is_key_byte(template.byte(i)) {
+        i += 1
+    }
+    if i == at + 2 {
+        return 0
+    }
+    if i + 1 < template.len() && template.byte(i) == '}' && template.byte(i + 1) == '}' {
+        i
+    } else {
+        0
+    }
+}
+
+priv fn is_key_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn value_for(key: str, values: TemplateValues) -> str {
+    match key {
+        "FILENAME" => values.filename.clone(),
+        "BREAKABLE_FILENAME" => values.breakable_filename.clone(),
+        "NAME_CLASS" => values.name_class.clone(),
+        "EXTENSION" => values.extension.clone(),
+        "SIZE" => values.size.clone(),
+        "PATH" => values.path.clone(),
+        "EXPIRES_AT" => values.expires_at.clone(),
+        _ => "",
+    }
+}
+
+priv fn long_name(filename: str) -> bool {
+    let count: u64 = 0
+    for c in filename.chars() {
+        count += if c > 65535 { 2 } else { 1 }
+    }
+    count > 16
+}
+
+priv fn extension_label(filename: str) -> str {
+    let dot: u64 = 0
+    let found: bool = false
+    for i in 0..filename.len() {
+        if filename.byte(i) == '.' {
+            dot = i
+            found = true
+        }
+    }
+    if !found {
+        return "FILE"
+    }
+    let start: u64 = dot + 1
+    let len: u64 = filename.len() - start
+    if len == 0 || len > 4 {
+        return "FILE"
+    }
+    let out = std.bytes.Bytes.new()
+    for i in start..filename.len() {
+        let b: u8 = filename.byte(i)
+        if b >= '0' && b <= '9' {
+            out.push_byte(b)
+        } else if b >= 'A' && b <= 'Z' {
+            out.push_byte(b)
+        } else if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else {
+            return "FILE"
+        }
+    }
+    out.to_str() ?? "FILE"
+}
+
+priv fn breakable_name(filename: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..filename.len() {
+        let b: u8 = filename.byte(i)
+        if i > 0 && (b == '_' || b == '.' || b == '-') {
+            out.push_str("<wbr>")
+            out.push_byte(b)
+        } else {
+            push_escaped_byte(mut out, b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn escape_html(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..value.len() {
+        push_escaped_byte(mut out, value.byte(i))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_escaped_byte(mut out: std.bytes.Bytes, b: u8) {
+    match b {
+        '&' => out.push_str("&amp;"),
+        '<' => out.push_str("&lt;"),
+        '>' => out.push_str("&gt;"),
+        '"' => out.push_str("&quot;"),
+        '\'' => out.push_str("&#39;"),
+        _ => out.push_byte(b),
+    }
+}
