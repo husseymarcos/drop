@@ -1,12 +1,7 @@
 namespace drop
 
 priv fn named_content(file_name: str, text: str) -> DropContent {
-    DropContent {
-        file_name: file_name.clone(),
-        mime_type: "text/plain",
-        size: text.len(),
-        source: .BytesNear { bytes: std.bytes.of_str(text) },
-    }
+    DropContent.uploaded(file_name, "text/plain", std.bytes.of_str(text))
 }
 
 priv fn page_of(move outcome: ShowOutcome) -> PageResponse {
@@ -47,12 +42,7 @@ test "answers 410 once a known drop has expired" {
 test "shows the file name and size on the recipient page" {
     provide { std.sys.Clock.Test, drop.MovingRandom } {
         let ledger = DropLedger.new()?
-        let content = DropContent {
-            file_name: "notes.txt",
-            mime_type: "text/plain",
-            size: 2048,
-            source: .BytesNear { bytes: repeated_bytes(120u8, 2048) },
-        }
+        let content = DropContent.uploaded("notes.txt", "text/plain", repeated_bytes(120u8, 2048))
         let drop = ledger.create(content, std.time.millis(60000), .None)?
         let addr: DropAddress = drop.address.clone()
         let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
@@ -81,7 +71,7 @@ test "escapes html in file names" {
 test "a folder download yields a tar plan with its exact size" {
     provide { std.sys.Clock.Test, drop.MovingRandom } {
         let ledger = DropLedger.new()?
-        let source_entries: Vec<TarEntry> = [TarEntry.memory("a.txt", std.bytes.of_str("alpha"))]
+        let source_entries: Vec<TarEntry> = [TarEntry.stored("a.txt", 0, 5)]
         let for_size = source_entries.clone()
         let tar_size: u64 = tar_archive_size(for_size, 0)?
         let content = DropContent {
@@ -89,6 +79,7 @@ test "a folder download yields a tar plan with its exact size" {
             mime_type: "application/x-tar",
             size: tar_size,
             source: .FolderNear { entries: source_entries, modified_at: 0 },
+            stored: [std.bytes.of_str("alpha")],
         }
         let drop = ledger.create(content, std.time.millis(60000), .None)?
         let addr: DropAddress = drop.address.clone()
@@ -103,7 +94,7 @@ test "a folder download yields a tar plan with its exact size" {
                 match plan.source {
                     .FolderNear { entries, modified_at: _m } => assert entries.len() == 1,
                     .FileNear { path: _p } => assert false,
-                    .BytesNear { bytes: _b } => assert false,
+                    .StoredNear => assert false,
                 }
             },
             .Page(page) => assert page.status == 0,
@@ -126,7 +117,7 @@ test "a live download yields a plan and reports to the activity log" {
                 assert plan.size == 5
                 assert plan.log_message == "Download started: a.txt"
                 match plan.source {
-                    .BytesNear { bytes } => assert bytes.len() == 5 && bytes[0] == 97u8,
+                    .StoredNear => assert plan.address == addr,
                     .FileNear { path: _p } => assert false,
                     .FolderNear { entries: _entries, modified_at: _modified_at } => assert false,
                 }

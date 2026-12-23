@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import { parseCliArgs } from '../../src/cli/args-parser.ts';
-import { buildDropCommand, DURATIONS, expiryClock } from '../../site/drop-command.ts';
+import { buildDropCommand, expiryClock } from '../../site/drop-command.ts';
 
 describe('drop command builder', () => {
   it('leaves out the time when it is the default', () => {
@@ -10,13 +9,6 @@ describe('drop command builder', () => {
   it('adds the chosen time and flags', () => {
     expect(buildDropCommand('30m', ['-a marcos', '-p 9000']))
       .toBe('drop photos -t 30m -a marcos -p 9000');
-  });
-
-  it('only offers commands the CLI accepts', () => {
-    for (const duration of DURATIONS) {
-      const command = buildDropCommand(duration.flag, ['-a marcos', '--host en0', '-p 9000']);
-      expect(() => parseCliArgs(command.split(' ').slice(1))).not.toThrow();
-    }
   });
 
   it('tells when a link shared now stops working', () => {

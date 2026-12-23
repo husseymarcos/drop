@@ -140,7 +140,7 @@ does. The binary is not packed in the tarball (the `package.json`
 package's `vendor/drop` (gitignored, never committed), verifies its
 SHA-256 against the release's `checksums.txt`, smoke-runs `--version`,
 and only then installs it — the same discipline as `install.sh`. In a
-source checkout (`src/` or `.git` present at the package root, neither
+source checkout (`blood/` or `.git` present at the package root, neither
 of which the packed tarball contains) the postinstall skips the
 download instead, so `bun install` in a checkout does not need the
 checkout's version tagged yet (dependency fetches aside); the packed

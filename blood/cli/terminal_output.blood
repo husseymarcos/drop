@@ -40,16 +40,6 @@ pub fn render_share_card(title: str, urls: ShareUrls, qr: str) -> str {
     out
 }
 
-@derive(Copy)
-pub struct LiveStatus {
-    priv expires_at_ns: u64,
-    priv active: bool,
-}
-
-pub fn LiveStatus.new(expires_at_ns: u64) -> LiveStatus {
-    LiveStatus { expires_at_ns, active: false }
-}
-
 priv fn remaining_text(expires_at_ns: u64) -> str needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     let ms: i64 = if expires_at_ns > now {
@@ -60,71 +50,59 @@ priv fn remaining_text(expires_at_ns: u64) -> str needs { std.sys.Clock } {
     format_remaining(ms)
 }
 
-priv fn write_clear() -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("\r\x1b[2K")?
+const CLEAR_LINE: str = "\r\x1b[2K"
+const TICK_NS: u64 = 1000000000
+
+priv fn countdown_line(expires_at_ns: u64) -> str needs { std.sys.Clock } {
+    "${CLEAR_LINE}  Link expires in ${remaining_text(expires_at_ns)}"
 }
 
-priv fn render_countdown(expires_at_ns: u64) -> () needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
-    let left = remaining_text(expires_at_ns)
-    std.sys.Stdio.write_out("\r\x1b[2K  Link expires in $left")?
+priv fn write_status(text: str) needs { std.sys.Stdio } {
+    let _written = try {
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch { std.sys.IoError { .. } => false }
 }
 
-pub fn LiveStatus.start(mut s: LiveStatus) -> () needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
-    if !std.sys.Stdio.is_tty(1) {
-        return ()
-    }
-    render_countdown(s.expires_at_ns)?
-    s.active = true
-}
-
-pub fn LiveStatus.log(mut s: LiveStatus, message: str) -> () needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
-    if std.sys.Stdio.is_tty(1) {
-        write_clear()?
-    }
-    std.sys.Stdio.write_out("  $message\n")?
-    if s.active {
-        render_countdown(s.expires_at_ns)?
-    }
-}
-
-pub fn LiveStatus.stop(mut s: LiveStatus) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
-    s.active = false
-    if std.sys.Stdio.is_tty(1) {
-        write_clear()?
-    }
-}
-
-pub fn tick_until(
+/// Owns the terminal while drops are live: prints each activity message
+/// on its own line and, on a terminal, keeps one countdown line below
+/// them. Nothing else may write to stdout meanwhile. Once `token` is
+/// cancelled it prints what is left, clears the countdown and returns, so
+/// cancel it only after the last message is in.
+pub fn run_live_status(
+    activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
     expires_at_ns: u64,
     token: std.tasks.CancelToken,
-) -> () needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
-    if !std.sys.Stdio.is_tty(1) {
-        return ()
-    }
+) needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let interactive: bool = std.sys.Stdio.is_tty(1)
+    let next_tick: u64 = std.sys.Clock.now()
     loop {
-        if token.is_cancelled() {
-            return ()
+        let stopping: bool = token.is_cancelled()
+        let messages: Vec<str> = activity.with_mutex { mut v => std.mem.take(mut v) }
+        let now: u64 = std.sys.Clock.now()
+        let ticked: bool = now >= next_tick
+        if ticked {
+            next_tick = now + TICK_NS
         }
-        let cancelled = try {
-            std.tasks.sleep(std.time.seconds(1))?
+        let out: str = ""
+        if interactive && (stopping || !messages.is_empty()) {
+            out.push(CLEAR_LINE)
+        }
+        for message in messages {
+            out.push("  $message\n")
+        }
+        if interactive && !stopping && (ticked || !messages.is_empty()) {
+            out.push(countdown_line(expires_at_ns))
+        }
+        if !out.is_empty() {
+            write_status(out)
+        }
+        if stopping {
+            return
+        }
+        let _woken = try {
+            std.tasks.sleep(std.time.millis(50))?
             false
-        } catch {
-            std.tasks.Cancelled { .. } => true
-        }
-        if cancelled {
-            return ()
-        }
-        if token.is_cancelled() {
-            return ()
-        }
-        let failed = try {
-            render_countdown(expires_at_ns)?
-            false
-        } catch {
-            std.sys.IoError { .. } => true
-        }
-        if failed {
-            return ()
-        }
+        } catch { std.tasks.Cancelled { .. } => true }
     }
 }

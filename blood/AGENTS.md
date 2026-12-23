@@ -1,8 +1,8 @@
-# Blood rewrite: working in `blood/`
+# Working in `blood/`
 
-This package is the Blood rewrite of the `drop` CLI (spec: husseymarcos/drop#17, scaffold: #19).
-It builds a native `drop` binary with no Bun runtime. The Bun app in `../src/` is untouched and
-keeps shipping; do not edit it from here (the landing page in `../site/` imports from it).
+This package is Drop: it builds the native `drop` binary that ships. The module map is in
+`../ARCHITECTURE.md`. The pages it embeds are edited in `../views/`; run
+`python3 generate_views.py` afterwards to refresh `views.blood`.
 
 Plain HTTP only, as today. Use Blood's own `std` and `pkg/*` packages only; do not use Blood's
 TLS packages. The compiler is pinned to **v0.0.19** — upgrading it is its own PR.
@@ -96,7 +96,7 @@ blood build                  # native binary at ./drop (git-ignored)
 
 Inner loop: edit, then `blood test`. Finish gate: `blood check` + `blood lint` + `blood test`
 + `blood build`. CI (`.github/workflows/blood.yml`) runs all of them on macOS arm64 and
-Linux x64 for pushes and PRs targeting `blood-rewrite`.
+Linux x64 for pushes and PRs targeting `main`.
 
 ## Version
 
@@ -109,13 +109,12 @@ CI runs it. When bumping the version, change `package.json` and both Blood copie
 
 `.github/workflows/blood-release.yml` builds and publishes the native binary (tag push
 `v<version>`, or a dispatch dry run / prerelease). See `../docs/blood-release.md` for triggers,
-platform limits, and the maintainer cutover steps. Do not edit `src/` for a release.
+platform limits, and the maintainer cutover steps.
 
 ## Layout and rules
 
 - `package.blood` — manifest (`name: "drop"`, `entry: "drop.main"`).
-- `main.blood` — entry point (namespace `drop`). Scaffold scope (#19): `--version`/`-v` only;
-  other arguments currently exit 0 silently. The full CLI lands in later sub-issues of #17.
+- `main.blood` — entry point (namespace `drop`): wires one run together.
 - `.blood/` is the local Blood store; it is git-ignored (root `.gitignore` and `blood/.gitignore`).
   Never commit it.
-- Tests live inline in `main.blood` for now; larger modules get sibling `*_tests.blood` files.
+- Tests live in sibling `*_tests.blood` files; `main.blood` keeps a few inline.

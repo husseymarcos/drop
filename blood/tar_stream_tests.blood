@@ -5,30 +5,69 @@ priv struct ParsedEntry {
     bytes: Vec<u8>
 }
 
-priv fn collect_tar(move entries: Vec<TarEntry>, modified_at: i64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, tar.Error } {
+/// A file for a test archive: uploaded bytes, or a file on disk.
+priv enum TestFile {
+    Uploaded { path: str, bytes: Vec<u8> },
+    OnDisk { path: str, disk_path: str, size: u64 },
+}
+
+priv fn uploaded(path: str, bytes: Vec<u8>) -> TestFile {
+    .Uploaded { path: path.clone(), bytes: bytes.clone() }
+}
+
+priv fn split_files(files: Vec<TestFile>) -> (Vec<TarEntry>, Vec<Vec<u8>>) {
+    let entries: Vec<TarEntry> = []
+    let stored: Vec<Vec<u8>> = []
+    for file in files {
+        match file {
+            .Uploaded { path, bytes } => {
+                entries.push(TarEntry.stored(path, stored.len(), bytes.len()))
+                stored.push(bytes.clone())
+            },
+            .OnDisk { path, disk_path, size } => entries.push(TarEntry.disk(path, disk_path, size)),
+        }
+    }
+    (entries, stored)
+}
+
+priv fn announced_size(files: Vec<TestFile>, modified_at: i64) -> u64 fails { tar.Error } {
+    tar_archive_size(split_files(files).0, modified_at)?
+}
+
+priv fn stored_range(stored: Vec<Vec<u8>>, index: u64, offset: u64, want: u64) -> Vec<u8> {
+    stored[index].view_of()[offset..offset + want].to_vec()
+}
+
+priv fn stream_batches(move entries: Vec<TarEntry>, stored: Vec<Vec<u8>>, modified_at: i64) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, tar.Error } {
     let streamer = tar_stream_new(move entries, modified_at)?
-    let out: Vec<u8> = []
+    let out: Vec<Vec<u8>> = []
     let done = false
     while !done {
-        match streamer.next_batch()? {
-            .Some(batch) => out.push_bytes(batch.view_of()),
+        let batch = streamer.next_batch() { index, offset, want => stored_range(stored, index, offset, want) }?
+        match batch {
+            .Some(bytes) => out.push(move bytes),
             .None => done = true,
         }
     }
     out
 }
 
-priv fn collect_batches(move entries: Vec<TarEntry>, modified_at: i64) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, tar.Error } {
-    let streamer = tar_stream_new(move entries, modified_at)?
-    let out: Vec<Vec<u8>> = []
-    let done = false
-    while !done {
-        match streamer.next_batch()? {
-            .Some(batch) => out.push(move batch),
-            .None => done = true,
-        }
+priv fn stream_tar(move entries: Vec<TarEntry>, stored: Vec<Vec<u8>>, modified_at: i64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, tar.Error } {
+    let out: Vec<u8> = []
+    for batch in stream_batches(move entries, stored, modified_at)? {
+        out.push_bytes(batch.view_of())
     }
     out
+}
+
+priv fn collect_batches(files: Vec<TestFile>, modified_at: i64) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, tar.Error } {
+    let (entries, stored) = split_files(files)
+    stream_batches(move entries, stored, modified_at)?
+}
+
+priv fn collect_tar(files: Vec<TestFile>, modified_at: i64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, tar.Error } {
+    let (entries, stored) = split_files(files)
+    stream_tar(move entries, stored, modified_at)?
 }
 
 priv fn parse_tar(archive: Vec<u8>) -> Vec<ParsedEntry> fails { tar.Error } {
@@ -105,15 +144,15 @@ priv fn join_repeated(piece: str, times: u64) -> str fails { std.Malformed } {
 
 test "streams a tar whose length matches the announced size" {
     provide { std.sys.SystemFs, std.sys.Clock.Test } {
-        let entries: Vec<TarEntry> = [
-            TarEntry.memory("pkg/a.txt", std.bytes.of_str("alpha")),
-            TarEntry.memory("pkg/src/b.txt", repeated_byte(98u8, 1500)),
+        let entries: Vec<TestFile> = [
+            uploaded("pkg/a.txt", std.bytes.of_str("alpha")),
+            uploaded("pkg/src/b.txt", repeated_byte(98u8, 1500)),
         ]
-        let for_content = entries.clone()
-        let content = build_tar_content(move for_content, "pkg")?
+        let (tar_entries, stored) = split_files(entries)
+        let content = build_tar_content(move tar_entries, move stored, "pkg")?
         assert content.file_name == "pkg.tar"
         assert content.mime_type == "application/x-tar"
-        let archive = collect_tar(move entries, 0)?
+        let archive = collect_tar(entries, 0)?
         assert archive.len() == content.size
     }
 }
@@ -122,12 +161,12 @@ test "produces an archive that standard readers can unpack" {
     provide { std.sys.SystemFs } {
         let long_path: str = "deep/${join_repeated("nested-folder/", 10)?}file.txt"
         let unsplittable_path: str = "${join_repeated("n", 150)?}.txt"
-        let entries: Vec<TarEntry> = [
-            TarEntry.memory("a.txt", std.bytes.of_str("alpha")),
-            TarEntry.memory(long_path, std.bytes.of_str("long name")),
-            TarEntry.memory(unsplittable_path, std.bytes.of_str("pax path")),
+        let entries: Vec<TestFile> = [
+            uploaded("a.txt", std.bytes.of_str("alpha")),
+            uploaded(long_path, std.bytes.of_str("long name")),
+            uploaded(unsplittable_path, std.bytes.of_str("pax path")),
         ]
-        let archive = collect_tar(move entries, 1700000000)?
+        let archive = collect_tar(entries, 1700000000)?
         let parsed = parse_tar(archive)?
         assert parsed.len() == 3
         assert parsed_text(parsed, "a.txt")? == "alpha"
@@ -138,10 +177,9 @@ test "produces an archive that standard readers can unpack" {
 
 test "can be streamed more than once" {
     provide { std.sys.SystemFs } {
-        let entries: Vec<TarEntry> = [TarEntry.memory("a.txt", std.bytes.of_str("alpha"))]
-        let first_entries = entries.clone()
-        let first = collect_tar(move first_entries, 1700000000)?
-        let second = collect_tar(move entries, 1700000000)?
+        let entries: Vec<TestFile> = [uploaded("a.txt", std.bytes.of_str("alpha"))]
+        let first = collect_tar(entries, 1700000000)?
+        let second = collect_tar(entries, 1700000000)?
         assert second.len() == first.len()
         assert second.view_of() == first.view_of()
     }
@@ -149,20 +187,20 @@ test "can be streamed more than once" {
 
 test "packs small files into few chunks" {
     provide { std.sys.SystemFs } {
-        let entries: Vec<TarEntry> = []
+        let entries: Vec<TestFile> = []
         for index in 0..500u64 {
-            entries.push(TarEntry.memory("f${index}.txt", std.bytes.of_str("file ${index}")))
+            entries.push(uploaded("f${index}.txt", std.bytes.of_str("file ${index}")))
         }
-        let batches = collect_batches(move entries, 1700000000)?
+        let batches = collect_batches(entries, 1700000000)?
         assert batches.len() < 10
     }
 }
 
 test "an empty folder streams just the trailing blocks" {
     provide { std.sys.SystemFs } {
-        let entries: Vec<TarEntry> = []
-        let announced: u64 = tar_archive_size(entries.clone(), 1700000000)?
-        let archive = collect_tar(move entries, 1700000000)?
+        let entries: Vec<TestFile> = []
+        let announced: u64 = announced_size(entries, 1700000000)?
+        let archive = collect_tar(entries, 1700000000)?
         assert announced == 1024
         assert archive.len() == announced
         let parsed = parse_tar(archive)?
@@ -177,36 +215,36 @@ priv fn repeat_text(piece: str, times: u64) -> str fails { std.Malformed } {
 
 test "keeps every file intact when small large and empty files are mixed" {
     provide { std.sys.SystemFs } {
-        let entries: Vec<TarEntry> = []
+        let entries: Vec<TestFile> = []
         let expected_paths: Vec<str> = []
         let expected_texts: Vec<str> = []
         for index in 0..300u64 {
             let path: str = "small/${index}.txt"
             let text: str = repeat_text("${index}", index)?
-            entries.push(TarEntry.memory(path.clone(), std.bytes.of_str(text.clone())))
+            entries.push(uploaded(path.clone(), std.bytes.of_str(text.clone())))
             expected_paths.push(path)
             expected_texts.push(text)
         }
-        entries.push(TarEntry.memory("large.bin", repeated_byte(76u8, 700001)))
+        entries.push(uploaded("large.bin", repeated_byte(76u8, 700001)))
         expected_paths.push("large.bin")
         expected_texts.push(repeat_text("L", 700001)?)
-        entries.push(TarEntry.memory("empty.txt", []))
+        entries.push(uploaded("empty.txt", []))
         expected_paths.push("empty.txt")
         expected_texts.push("")
         for index in 0..300u64 {
             let path: str = "medium/${index}.txt"
             let text: str = repeat_text("m", 5000 + index)?
-            entries.push(TarEntry.memory(path.clone(), std.bytes.of_str(text.clone())))
+            entries.push(uploaded(path.clone(), std.bytes.of_str(text.clone())))
             expected_paths.push(path)
             expected_texts.push(text)
         }
         let long_path: str = "${repeat_text("long-folder/", 12)?}file.txt"
-        entries.push(TarEntry.memory(long_path.clone(), std.bytes.of_str("long path")))
+        entries.push(uploaded(long_path.clone(), std.bytes.of_str("long path")))
         expected_paths.push(long_path)
         expected_texts.push("long path")
 
-        let announced: u64 = tar_archive_size(entries, 1700000000)?
-        let archive = collect_tar(move entries, 1700000000)?
+        let announced: u64 = announced_size(entries, 1700000000)?
+        let archive = collect_tar(entries, 1700000000)?
         assert archive.len() == announced
         let parsed = parse_tar(archive)?
         assert parsed.len() == expected_paths.len()
@@ -224,13 +262,13 @@ test "keeps later files readable when a small file shrinks after the drop starts
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let path = tmp_file("drop30shrink", "shrinking.txt")?
         std.sys.Fs.write(path, repeated_byte(120u8, 2000))?
-        let entries: Vec<TarEntry> = [
-            TarEntry.disk("shrinking.txt", path.clone(), 2000),
-            TarEntry.memory("after.txt", std.bytes.of_str("still here")),
+        let entries: Vec<TestFile> = [
+            .OnDisk { path: "shrinking.txt", disk_path: path.clone(), size: 2000 },
+            uploaded("after.txt", std.bytes.of_str("still here")),
         ]
-        let announced: u64 = tar_archive_size(entries, 1700000000)?
+        let announced: u64 = announced_size(entries, 1700000000)?
         std.sys.Fs.write(path, std.bytes.of_str("x"))?
-        let archive = collect_tar(move entries, 1700000000)?
+        let archive = collect_tar(entries, 1700000000)?
         assert archive.len() == announced
         let parsed = parse_tar(archive)?
         assert parsed_text(parsed, "after.txt")? == "still here"
@@ -242,9 +280,9 @@ test "keeps later files readable when a small file shrinks after the drop starts
 test "fails the download when a file disappears" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let path = tmp_file("drop30missing", "missing.txt")?
-        let entries: Vec<TarEntry> = [TarEntry.disk("missing.txt", path.clone(), 10)]
+        let entries: Vec<TestFile> = [.OnDisk { path: "missing.txt", disk_path: path.clone(), size: 10 }]
         let failed = try {
-            collect_tar(move entries, 1700000000)?
+            collect_tar(entries, 1700000000)?
             false
         } catch { std.sys.IoError { .. } => true, _ => ? }
         assert failed
@@ -262,7 +300,7 @@ test "announced and sent sizes match over random sizes and path lengths" {
         for _case in 0..120u64 {
             seed = lcg_next(seed)
             let count: u64 = seed % 7u64
-            let entries: Vec<TarEntry> = []
+            let entries: Vec<TestFile> = []
             let expected: Vec<ParsedEntry> = []
             for j in 0..count {
                 seed = lcg_next(seed)
@@ -289,12 +327,11 @@ test "announced and sent sizes match over random sizes and path lengths" {
                     _ => "${join_repeated("café/", 10)?}f.txt",
                 }
                 let bytes: Vec<u8> = repeated_byte((seed % 251u64).to_u8(), size)
-                entries.push(TarEntry.memory(path.clone(), bytes.clone()))
+                entries.push(uploaded(path.clone(), bytes.clone()))
                 expected.push(ParsedEntry { path: path, bytes: bytes })
             }
-            let for_size = entries.clone()
-            let announced: u64 = tar_archive_size(for_size, 1700000000)?
-            let archive = collect_tar(move entries, 1700000000)?
+            let announced: u64 = announced_size(entries, 1700000000)?
+            let archive = collect_tar(entries, 1700000000)?
             assert archive.len() == announced
             let parsed = parse_tar(archive)?
             assert parsed.len() == expected.len()
@@ -312,15 +349,15 @@ test "system tar unpacks the archive" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let long_path: str = "deep/${join_repeated("nested-folder/", 10)?}file.txt"
         let pax_path: str = "${join_repeated("n", 150)?}.txt"
-        let entries: Vec<TarEntry> = [
-            TarEntry.memory("a.txt", std.bytes.of_str("alpha")),
-            TarEntry.memory(long_path, std.bytes.of_str("long name")),
-            TarEntry.memory(pax_path, std.bytes.of_str("pax path")),
-            TarEntry.memory("café.txt", std.bytes.of_str("utf8 name")),
-            TarEntry.memory("empty.txt", []),
-            TarEntry.memory("folder/big.bin", repeated_byte(66u8, 300000)),
+        let entries: Vec<TestFile> = [
+            uploaded("a.txt", std.bytes.of_str("alpha")),
+            uploaded(long_path, std.bytes.of_str("long name")),
+            uploaded(pax_path, std.bytes.of_str("pax path")),
+            uploaded("café.txt", std.bytes.of_str("utf8 name")),
+            uploaded("empty.txt", []),
+            uploaded("folder/big.bin", repeated_byte(66u8, 300000)),
         ]
-        let archive = collect_tar(move entries, 1700000000)?
+        let archive = collect_tar(entries, 1700000000)?
         let dir = tmp_dir("drop30systar")?
         let tar_path: str = std.path.join(dir, "out.tar")
         std.sys.Fs.write(tar_path, archive)?
@@ -344,5 +381,16 @@ test "system tar unpacks the archive" {
         assert big.len() == 300000
         assert big.view_of() == repeated_byte(66u8, 300000).view_of()
         let _removed = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "ends the stream when stored bytes are gone" {
+    provide { std.sys.SystemFs } {
+        let streamer = tar_stream_new([TarEntry.stored("a.txt", 0, 5)], 1700000000)?
+        let failed = try {
+            let _batch = streamer.next_batch() { _index, _offset, _want => [] }?
+            false
+        } catch { std.sys.IoError { .. } => true }
+        assert failed
     }
 }

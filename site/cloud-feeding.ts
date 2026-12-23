@@ -1,4 +1,4 @@
-import { formatRemaining } from '../src/cli/terminal-output.ts';
+import { formatRemaining } from './format-remaining.ts';
 import { Mascot } from './mascot.ts';
 import { QrRain } from './qr-rain.ts';
 import { createSampleLink, SAMPLE_LIFETIME_MS } from './sample-link.ts';

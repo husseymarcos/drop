@@ -9,6 +9,7 @@ import {
   startDrop,
   type RunningDrop,
 } from './harness.ts';
+import { buildDropCommand, DURATIONS } from '../../site/drop-command.ts';
 
 const HELP_TEXT = `
 Drop - share a file over your Wi-Fi with a link and a QR code
@@ -210,6 +211,17 @@ describe.skipIf(!DROP_BIN)('drop binary cli', () => {
       expect(response.status).toBe(200);
       expect(await response.text()).toContain('hello.txt');
       await drop.stop('SIGINT');
+    }
+  });
+
+  it('accepts every command the site offers', async () => {
+    dir = await makeTempDir();
+    const missing = join(dir, 'photos');
+    for (const duration of DURATIONS) {
+      const command = buildDropCommand(duration.flag, ['-a marcos', '--host en0', '-p 9000']);
+      const args = command.split(' ').slice(1).map((arg) => arg === 'photos' ? missing : arg);
+      const result = await runCli(args);
+      expect(result.stderr).toContain(`Cannot read ${missing}: ENOENT`);
     }
   });
 });

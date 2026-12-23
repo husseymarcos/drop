@@ -1,15 +1,26 @@
 namespace drop
 
-/// The multipart slack the TS server allows past `--max-upload`: the
-/// declared body may exceed the cap by this much before reading stops.
+/// Bytes allowed past `--max-upload` for multipart headers and boundaries
+/// before reading stops.
 pub const UPLOAD_OVERHEAD_BYTES: u64 = 1048576
 
-/// What an upload needs from the server: how long the new drop lives and
-/// the largest accepted upload, in bytes.
+const FILE_FIELD: str = "file"
+const DIRECTORY_FIELD: str = "directoryName"
+
+/// Why an upload is turned away, at any point from its headers to its end.
 @derive(Copy)
-pub struct UploadConfig {
-    pub duration: std.time.Duration,
-    pub max_bytes: u64,
+pub enum UploadRefusal {
+    Malformed,
+    MissingFile,
+    TooLarge { max_bytes: u64 },
+}
+
+pub fn refusal_response(refusal: UploadRefusal) -> PageResponse {
+    match refusal {
+        .Malformed => text_response(400, "Malformed upload"),
+        .MissingFile => text_response(400, "Missing file"),
+        .TooLarge { max_bytes } => text_response(413, "Upload exceeds the ${format_bytes(max_bytes)} limit"),
+    }
 }
 
 /// One upload answer plus, on success, the activity line prefix and the
@@ -20,23 +31,104 @@ pub struct UploadResult {
     pub path: Option<str>,
 }
 
+/// One upload on its way in. Feed it body bytes in any split, then hand it
+/// to `create_upload`. It owns every upload rule: what counts as a file,
+/// and the size cap on the declared length, on each chunk and on the total.
+/// Uploads never touch disk.
+pub struct UploadIntake {
+    priv parser: drop.multipart.Parser,
+    priv max_bytes: u64,
+    priv files: Vec<drop.multipart.Part>,
+    priv file_bytes: u64,
+    priv directory_seen: bool,
+    priv directory_name: Option<str>,
+}
+
+/// Opens an upload from its headers. `declared_bytes` is the
+/// `Content-Length`, absent for a chunked body; past the cap it is refused
+/// before any body byte is read.
+pub fn UploadIntake.open(
+    content_type: Option<str>,
+    declared_bytes: Option<u64>,
+    max_bytes: u64,
+) -> UploadIntake fails { UploadRefusal } {
+    if declared_bytes is .Some(declared) {
+        if declared > max_bytes {
+            fail .TooLarge { max_bytes }
+        }
+    }
+    let ctype: str = match content_type {
+        .Some(v) => v.clone(),
+        .None => fail .Malformed,
+    }
+    let parser = try {
+        drop.multipart.Parser.new(ctype, upload_limits(max_bytes))?
+    } catch {
+        e => fail refusal_for(e, max_bytes),
+    }
+    UploadIntake {
+        parser,
+        max_bytes,
+        files: [],
+        file_bytes: 0,
+        directory_seen: false,
+        directory_name: .None,
+    }
+}
+
+pub fn UploadIntake.feed(mut u: UploadIntake, chunk: [u8]) fails { UploadRefusal } {
+    let parts = try { u.parser.feed(chunk)? } catch { e => fail refusal_for(e, u.max_bytes) }
+    accept_parts(mut u, move parts)?
+    let in_flight: u64 = if u.parser.current_is_file(FILE_FIELD) { u.parser.current_body_len() } else { 0 }
+    if in_flight > u.max_bytes - u.file_bytes {
+        fail .TooLarge { max_bytes: u.max_bytes }
+    }
+}
+
+priv fn refusal_for(e: drop.multipart.MultipartError, max_bytes: u64) -> UploadRefusal {
+    match e {
+        .Malformed => .Malformed,
+        .TooLarge => .TooLarge { max_bytes },
+    }
+}
+
+priv fn accept_parts(mut u: UploadIntake, move parts: Vec<drop.multipart.Part>) fails { UploadRefusal } {
+    for part in move parts {
+        if part.name == DIRECTORY_FIELD {
+            if !u.directory_seen {
+                u.directory_seen = true
+                if part.filename is .None {
+                    u.directory_name = trimmed_name(part.body.view_of())
+                }
+            }
+        } else if part.name == FILE_FIELD && part.filename is .Some(_) {
+            if part.body.len() > u.max_bytes - u.file_bytes {
+                fail .TooLarge { max_bytes: u.max_bytes }
+            }
+            u.file_bytes += part.body.len()
+            u.files.push(part)
+        }
+    }
+}
+
+priv fn finish_intake(move u: UploadIntake) -> DropContent needs { std.sys.Clock } fails { UploadRefusal } {
+    let rest = try { u.parser.finish()? } catch { e => fail refusal_for(e, u.max_bytes) }
+    accept_parts(mut u, move rest)?
+    if u.files.is_empty() {
+        fail .MissingFile
+    }
+    build_content(move u.files, u.directory_name)?
+}
+
 /// Multipart limits for one upload body: the cap plus overhead, with the
-/// parser's usual part and header bounds.
-pub fn upload_limits(max_bytes: u64) -> drop.multipart.Limits {
+/// parser's usual header bounds.
+priv fn upload_limits(max_bytes: u64) -> drop.multipart.Limits {
     let total: u64 = if max_bytes > std.u64.MAX - UPLOAD_OVERHEAD_BYTES {
         std.u64.MAX
     } else {
         max_bytes + UPLOAD_OVERHEAD_BYTES
     }
     drop.multipart.Limits { max_total_bytes: total, max_parts: 1000000, max_header_bytes: 16384 }
-}
-
-pub fn upload_malformed_response() -> PageResponse {
-    text_response(400, "Malformed upload")
-}
-
-pub fn upload_too_large_response(max_bytes: u64) -> PageResponse {
-    text_response(413, "Upload exceeds the ${format_bytes(max_bytes)} limit")
 }
 
 priv fn text_response(status: u64, body: str) -> PageResponse {
@@ -48,53 +140,22 @@ priv fn text_response(status: u64, body: str) -> PageResponse {
     }
 }
 
-/// Creates a drop from parsed multipart parts exactly like the TS
-/// UploadHandler: no `file` parts answers 400, files past the cap answer
-/// 413, one file is one drop and anything else is one tar drop.
+/// Ends an upload and creates its drop: one file is one drop, anything
+/// else is one tar drop.
 pub fn create_upload(
     ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
-    config: UploadConfig,
-    move parts: Vec<drop.multipart.Part>,
+    duration: std.time.Duration,
+    move intake: UploadIntake,
 ) -> UploadResult needs { std.sys.Clock, std.sys.Random } {
-    let files: Vec<drop.multipart.Part> = []
-    let directory_name: Option<str> = .None
-    let total: u64 = 0
-    let over = false
-    let dir_seen = false
-    for part in move parts {
-        if part.name == "directoryName" {
-            if !dir_seen {
-                dir_seen = true
-                if part.filename is .None {
-                    directory_name = trimmed_name(part.body.view_of())
-                }
-            }
-        } else if part.name == "file" && part.filename is .Some(_) {
-            if !over {
-                total += part.body.len()
-                if total > config.max_bytes {
-                    over = true
-                }
-            }
-            files.push(part)
-        }
+    let content = try { finish_intake(move intake)? } catch {
+        refusal => return UploadResult { response: refusal_response(refusal), log_message: .None, path: .None },
     }
-    if files.is_empty() {
-        return UploadResult { response: text_response(400, "Missing file"), log_message: .None, path: .None }
-    }
-    if over {
-        return UploadResult { response: upload_too_large_response(config.max_bytes), log_message: .None, path: .None }
-    }
-    let content = match build_content(move files, directory_name) {
-        .Ok(c) => c,
-        .Err(()) => return UploadResult { response: upload_malformed_response(), log_message: .None, path: .None },
-    }
-    let created = ledger.with_mutex { mut l => store_drop(mut l, move content, config.duration) }
+    let created = ledger.with_mutex { mut l => store_drop(mut l, move content, duration) }
     match created {
-        .Ok(info) => {
-            let path: str = info.address.path()
-            let size_label: str = format_bytes(info.file_size)
-            let body: str = upload_json(info)
+        .Ok(drop) => {
+            let path: str = drop.address.path()
+            let size_label: str = drop.size_label()
+            let body: str = upload_json(drop)
             let full_path: str = path.clone()
             UploadResult {
                 response: PageResponse {
@@ -103,7 +164,7 @@ pub fn create_upload(
                     body: std.bytes.of_str(body),
                     cache_control: false,
                 },
-                log_message: .Some("Received ${info.file_name} ($size_label)"),
+                log_message: .Some("Received ${drop.file_name} ($size_label)"),
                 path: .Some(full_path),
             }
         },
@@ -115,9 +176,9 @@ priv fn store_drop(
     mut l: DropLedger,
     move content: DropContent,
     duration: std.time.Duration,
-) -> Result<CreatedDrop, ()> needs { std.sys.Clock, std.sys.Random } {
+) -> Result<Drop, ()> needs { std.sys.Clock, std.sys.Random } {
     try {
-        .Ok(DropLedger.create_info(mut l, move content, duration, .None)?)
+        .Ok(DropLedger.create(mut l, move content, duration, .None)?)
     } catch {
         CreateError.SlugExhausted => .Err(()),
         std.os.Errno { .. } => .Err(()),
@@ -153,47 +214,25 @@ priv fn is_ascii_ws(b: u8) -> bool {
 priv fn build_content(
     move files: Vec<drop.multipart.Part>,
     directory_name: Option<str>,
-) -> Result<DropContent, ()> needs { std.sys.Clock } {
-    let single = files.len() == 1 && directory_name is .None
-    if single {
-        for part in move files {
-            return .Ok(single_content(move part))
-        }
-        return .Err(())
-    } else {
-        let name: str = match directory_name {
-            .Some(n) => n,
-            .None => {
-                let first_filename: str = match files.get_view(0) {
-                    .Some(p) => p.filename.clone() ?? "",
-                    .None => "",
-                }
-                let segment: str = first_segment(first_filename)
-                if segment.is_empty() { "directory" } else { segment }
-            },
-        }
-        let entries: Vec<TarEntry> = []
-        for part in move files {
-            let filename: str = part.filename.clone() ?? ""
-            entries.push(TarEntry.memory(filename, part.body))
-        }
-        let built = try { build_tar_content(move entries, name)? } catch {
-            tar.Error.Truncated { .. } => return .Err(()),
-            tar.Error.Checksum { .. } => return .Err(()),
-            tar.Error.BadNumber { .. } => return .Err(()),
-            tar.Error.NumberOverflow { .. } => return .Err(()),
-            tar.Error.BadMagic { .. } => return .Err(()),
-            tar.Error.UnsupportedType { .. } => return .Err(()),
-            tar.Error.EntryOverrun { .. } => return .Err(()),
-            tar.Error.EntryUnderrun { .. } => return .Err(()),
-            tar.Error.TooLarge { .. } => return .Err(()),
-            tar.Error.PaxMalformed { .. } => return .Err(()),
-            tar.Error.PathRejected { .. } => return .Err(()),
-            tar.Error.LinkRejected { .. } => return .Err(()),
-            tar.Error.WrongState { .. } => return .Err(()),
-        }
-        .Ok(built)
+) -> DropContent needs { std.sys.Clock } fails { UploadRefusal } {
+    if files.len() == 1 && directory_name is .None {
+        let only = files.pop() ?? fail .MissingFile
+        return single_content(move only)
     }
+    let name: str = match directory_name {
+        .Some(n) => n.clone(),
+        .None => {
+            let segment: str = first_segment(files[0].filename.clone() ?? "")
+            if segment.is_empty() { "directory" } else { segment }
+        },
+    }
+    let entries: Vec<TarEntry> = []
+    let stored: Vec<Vec<u8>> = []
+    for part in move files {
+        entries.push(TarEntry.stored(part.filename.clone() ?? "", stored.len(), part.body.len()))
+        stored.push(part.body)
+    }
+    try { build_tar_content(move entries, move stored, name)? } catch { _ => fail .Malformed }
 }
 
 priv fn first_segment(filename: str) -> str {
@@ -208,12 +247,7 @@ priv fn single_content(move part: drop.multipart.Part) -> DropContent {
         "" => "application/octet-stream",
         ct => mime_without_params(ct),
     }
-    DropContent {
-        file_name: name,
-        mime_type: mime,
-        size: part.body.len(),
-        source: .BytesNear { bytes: part.body },
-    }
+    DropContent.uploaded(name, mime, move part.body)
 }
 
 priv fn mime_without_params(content_type: str) -> str {
@@ -221,18 +255,18 @@ priv fn mime_without_params(content_type: str) -> str {
     content_type[0..at].clone()
 }
 
-priv fn upload_json(info: CreatedDrop) -> str {
+priv fn upload_json(drop: Drop) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"path\":")
-    out.push_str(json_string(info.address.path()))
+    out.push_str(json_string(drop.address.path()))
     out.push_str(",\"fileName\":")
-    out.push_str(json_string(info.file_name))
+    out.push_str(json_string(drop.file_name))
     out.push_str(",\"expiresAt\":")
-    out.push_str(json_string(format_iso8601(info.expires_at)))
+    out.push_str(json_string(format_iso8601(drop.expires_at)))
     out.push_str(",\"fileSize\":")
-    out.push_u64(info.file_size)
+    out.push_u64(drop.file_size)
     out.push_str(",\"mimeType\":")
-    out.push_str(json_string(info.mime_type))
+    out.push_str(json_string(drop.mime_type))
     out.push_str("}")
     try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
 }

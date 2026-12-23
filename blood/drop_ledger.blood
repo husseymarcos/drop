@@ -14,21 +14,37 @@ pub enum CreateError {
 /// `std.SecureMap`, never the unseeded `std.Map` (hash-flooding).
 ///
 /// Sharing: a ledger is plain borrowed state and is not thread-safe by
-/// itself. `create`/`clear` take it mutably; `resolve`/`has_expired`
+/// itself. `create` takes it mutably; `look_up`/`read_stored`
 /// borrow it. Serve concurrent requests through one
 /// `std.sync.Shared<std.sync.Mutex<DropLedger>>` and hold the lock only
 /// for the lookup or insert, never across network I/O.
 pub struct DropLedger {
-    priv drops: std.SecureMap<str, Drop>,
+    priv entries: std.SecureMap<str, LedgerEntry>,
+}
+
+priv struct LedgerEntry {
+    drop: Drop,
+    source: DownloadSource,
+    stored: Vec<Vec<u8>>,
+}
+
+/// What an address leads to: a live drop, one whose time is up, or nothing
+/// this ledger ever held.
+pub enum Lookup<R> {
+    Live(R),
+    Expired,
+    Unknown,
 }
 
 pub fn DropLedger.new() -> DropLedger needs { std.sys.Random } fails { std.sys.IoError } {
-    DropLedger { drops: std.SecureMap.new()? }
+    DropLedger { entries: std.SecureMap.new()? }
 }
 
+/// Records a drop at `address`, or at a fresh unique slug when there is
+/// none. The content moves in, so uploaded files are held once.
 pub fn DropLedger.create(
     mut l: DropLedger,
-    content: DropContent,
+    move content: DropContent,
     duration: std.time.Duration,
     address: Option<DropAddress>,
 ) -> Drop needs { std.sys.Clock, std.sys.Random } fails { CreateError, std.os.Errno } {
@@ -41,120 +57,57 @@ pub fn DropLedger.create(
     } catch {
         std.Overflow { .. } => std.time.Timestamp { ns: std.i64.MAX },
     }
-    let drop = Drop {
-        address: addr.clone(),
-        file_name: content.file_name.clone(),
-        file_size: content.size,
-        mime_type: content.mime_type.clone(),
-        content: content.clone(),
-        expires_at,
-    }
-    std.SecureMap.insert(mut l.drops, key_for(addr), drop.clone())
+    let DropContent { file_name, mime_type, size, source, stored } = content
+    let drop = Drop { address: addr, file_name, file_size: size, mime_type, expires_at }
+    std.SecureMap.insert(
+        mut l.entries,
+        key_for(drop.address),
+        LedgerEntry { drop: drop.clone(), source, stored },
+    )
     drop
 }
 
-/// What creating a drop produced, without the content itself: enough for
-/// a caller to answer about the new drop (uploads report it over HTTP)
-/// without cloning possibly large in-memory bytes back out of the ledger.
-pub struct CreatedDrop {
-    pub address: DropAddress,
-    pub file_name: str,
-    pub file_size: u64,
-    pub mime_type: str,
-    pub expires_at: std.time.Timestamp,
-}
-
-/// Creates a drop like `create`, but moves the content into the ledger
-/// and hands back only `CreatedDrop`, so an uploaded file in memory is
-/// stored once instead of being cloned on the way in.
-pub fn DropLedger.create_info(
-    mut l: DropLedger,
-    move content: DropContent,
-    duration: std.time.Duration,
-    address: Option<DropAddress>,
-) -> CreatedDrop needs { std.sys.Clock, std.sys.Random } fails { CreateError, std.os.Errno } {
-    let addr: DropAddress = match address {
-        .Some(a) => a.clone(),
-        .None => .Slug { value: unique_slug(l)? },
-    }
-    let expires_at: std.time.Timestamp = try {
-        std.time.add(std.sys.Clock.wall(), duration)?
-    } catch {
-        std.Overflow { .. } => std.time.Timestamp { ns: std.i64.MAX },
-    }
-    let info = CreatedDrop {
-        address: addr.clone(),
-        file_name: content.file_name.clone(),
-        file_size: content.size,
-        mime_type: content.mime_type.clone(),
-        expires_at,
-    }
-    let drop = Drop {
-        address: addr,
-        file_name: content.file_name.clone(),
-        file_size: content.size,
-        mime_type: content.mime_type.clone(),
-        content: content,
-        expires_at,
-    }
-    std.SecureMap.insert(mut l.drops, key_for(info.address), drop)
-    info
-}
-
-/// Metadata for one address plus whether a known drop has expired,
-/// copied out without the payload, so rendering a ticket page never
-/// clones uploaded bytes.
-pub fn DropLedger.resolve_meta(
+/// The only place expiry is decided: lends a live drop and its source to
+/// `f`, or says why there is none.
+pub fn DropLedger.look_up<R>(
     l: DropLedger,
     address: DropAddress,
-) -> (Option<CreatedDrop>, bool) needs { std.sys.Clock } {
-    let found = std.SecureMap.get_view_str(l.drops, key_for(address))
-    match found {
-        .Some(d) => {
-            if d.expires_at <= std.sys.Clock.wall() {
-                (.None, true)
+    f: |Drop, DownloadSource| -> R from { f },
+) -> Lookup<R> needs { std.sys.Clock } {
+    match std.SecureMap.get_view_str(l.entries, key_for(address)) {
+        .Some(entry) => {
+            if entry.drop.expires_at <= std.sys.Clock.wall() {
+                .Expired
             } else {
-                (.Some(CreatedDrop {
-                    address: d.address.clone(),
-                    file_name: d.file_name.clone(),
-                    file_size: d.file_size,
-                    mime_type: d.mime_type.clone(),
-                    expires_at: d.expires_at,
-                }), false)
+                .Live(f(entry.drop, entry.source))
             }
         },
-        .None => (.None, false),
+        .None => .Unknown,
     }
 }
 
-/// The payload source for one live drop, cloned once for a download;
-/// `None` when the drop is unknown or expired.
-pub fn DropLedger.resolve_source(l: DropLedger, address: DropAddress) -> Option<DownloadSource> needs { std.sys.Clock } {
-    let found = std.SecureMap.get_view_str(l.drops, key_for(address))
-    match found {
-        .Some(d) => if d.expires_at <= std.sys.Clock.wall() { .None } else { .Some(d.content.source.clone()) },
-        .None => .None,
+/// Copies out at most `want` bytes of one stored file from `offset`, so a
+/// download never holds the whole file twice. Expiry does not cut off a
+/// download that already started; clearing the ledger does, and then this
+/// comes back empty.
+pub fn DropLedger.read_stored(
+    l: DropLedger,
+    address: DropAddress,
+    index: u64,
+    offset: u64,
+    want: u64,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if std.SecureMap.get_view_str(l.entries, key_for(address)) is .Some(entry) {
+        if entry.stored.get_view(index) is .Some(bytes) {
+            if offset < bytes.len() {
+                let left: u64 = bytes.len() - offset
+                let take: u64 = if left < want { left } else { want }
+                out.push_bytes(bytes.view_of()[offset..offset + take])
+            }
+        }
     }
-}
-
-pub fn DropLedger.resolve(l: DropLedger, address: DropAddress) -> Option<Drop> needs { std.sys.Clock } {
-    let found = std.SecureMap.get_view_str(l.drops, key_for(address))
-    match found {
-        .Some(d) => if d.expires_at <= std.sys.Clock.wall() { .None } else { .Some(d.to_owned()) },
-        .None => .None,
-    }
-}
-
-pub fn DropLedger.has_expired(l: DropLedger, address: DropAddress) -> bool needs { std.sys.Clock } {
-    let found = std.SecureMap.get_view_str(l.drops, key_for(address))
-    match found {
-        .Some(d) => d.expires_at <= std.sys.Clock.wall(),
-        .None => false,
-    }
-}
-
-pub fn DropLedger.clear(mut l: DropLedger) {
-    std.SecureMap.clear(mut l.drops)
+    out
 }
 
 priv fn key_for(address: DropAddress) -> str {
@@ -167,7 +120,7 @@ priv fn key_for(address: DropAddress) -> str {
 priv fn unique_slug(l: DropLedger) -> str needs { std.sys.Random } fails { CreateError, std.os.Errno } {
     for _attempt in 0..100u64 {
         let candidate: str = SlugGenerator.new().next()?
-        if !std.SecureMap.contains_str(l.drops, key_for(.Slug { value: candidate.clone() })) {
+        if !std.SecureMap.contains_str(l.entries, key_for(.Slug { value: candidate.clone() })) {
             return candidate
         }
     }
