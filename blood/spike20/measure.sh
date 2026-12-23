@@ -252,14 +252,6 @@ done
 sleep 1
 SIZES1=""
 for i in 1 2 3; do SIZES1="$SIZES1 $(stat -c%s "$WORK/q2-$i.out" 2>/dev/null || echo 0)"; done
-sleep 1
-SIZES2=""
-for i in 1 2 3; do SIZES2="$SIZES2 $(stat -c%s "$WORK/q2-$i.out" 2>/dev/null || echo 0)"; done
-say "Q2 download sizes at probe window: $SIZES1 -> $SIZES2 (of 536870912)"
-GROWING=1
-set -- $SIZES1; A1=$1; A2=$2; A3=$3
-set -- $SIZES2; B1=$1; B2=$2; B3=$3
-[ "$B1" -gt "$A1" ] && [ "$B2" -gt "$A2" ] && [ "$B3" -gt "$A3" ] || GROWING=0
 TIMES=""
 CODES_OK=1
 for _ in 1 2 3 4 5; do
@@ -268,7 +260,16 @@ for _ in 1 2 3 4 5; do
   [ "$CODE" = "200" ] || CODES_OK=0
   TIMES="$TIMES $T"
 done
-say "Q2 page times (s):$TIMES codes_ok=$CODES_OK still_transferring=$GROWING"
+SIZES2=""
+for i in 1 2 3; do SIZES2="$SIZES2 $(stat -c%s "$WORK/q2-$i.out" 2>/dev/null || echo 0)"; done
+say "Q2 download sizes bracketing probes: $SIZES1 -> $SIZES2 (of 536870912)"
+GROWING=1
+set -- $SIZES1; A1=$1; A2=$2; A3=$3
+set -- $SIZES2; B1=$1; B2=$2; B3=$3
+[ "$B1" -gt "$A1" ] && [ "$B2" -gt "$A2" ] && [ "$B3" -gt "$A3" ] || GROWING=0
+INCOMPLETE=1
+[ "$B1" -lt 536870912 ] && [ "$B2" -lt 536870912 ] && [ "$B3" -lt 536870912 ] || INCOMPLETE=0
+say "Q2 page times (s):$TIMES codes_ok=$CODES_OK still_transferring=$GROWING incomplete=$INCOMPLETE"
 Q2_OK=1
 for p in $PIDS; do wait "$p" || Q2_OK=0; done
 for i in 1 2 3; do
@@ -276,11 +277,11 @@ for i in 1 2 3; do
   [ "$S" = "$SHA512" ] || Q2_OK=0
 done
 MEDIAN="$(printf '%s\n' $TIMES | sort -n | sed -n 3p)"
-say "Q2 median page seconds=$MEDIAN downloads_ok=$Q2_OK codes_ok=$CODES_OK growing=$GROWING"
-if [ "$Q2_OK" = "1" ] && [ "$CODES_OK" = "1" ] && [ "$GROWING" = "1" ] && python3 -c "exit(0 if float('$MEDIAN') < 1.0 else 1)"; then
+say "Q2 median page seconds=$MEDIAN downloads_ok=$Q2_OK codes_ok=$CODES_OK growing=$GROWING incomplete=$INCOMPLETE"
+if [ "$Q2_OK" = "1" ] && [ "$CODES_OK" = "1" ] && [ "$GROWING" = "1" ] && [ "$INCOMPLETE" = "1" ] && python3 -c "exit(0 if float('$MEDIAN') < 1.0 else 1)"; then
   pass "Q2 3 concurrent intact + transferring during probes + median page ${MEDIAN}s < 1s"
 else
-  fail "Q2 concurrent/page check (ok=$Q2_OK codes_ok=$CODES_OK growing=$GROWING median=$MEDIAN)"
+  fail "Q2 concurrent/page check (ok=$Q2_OK codes_ok=$CODES_OK growing=$GROWING incomplete=$INCOMPLETE median=$MEDIAN)"
 fi
 cleanup_server
 
@@ -399,20 +400,63 @@ python3 -u "$WORK/fast_client.py" "$SRV_PORT" "$WORK/q5c-counter" > "$WORK/q5c-d
 DL_PID=$!
 python3 -u "$WORK/partial_client.py" "$SRV_PORT" > "$WORK/q5c-partial.log" 2>&1 &
 PARTIAL_PID=$!
+PARTIAL_READY=0
+for _ in $(seq 1 50); do
+  grep -q "partial head sent" "$WORK/q5c-partial.log" 2>/dev/null && { PARTIAL_READY=1; break; }
+  sleep 0.1
+done
 EXIT_OK=0
 for _ in $(seq 1 80); do
   kill -0 "$SRV_PID" 2>/dev/null || { EXIT_OK=1; break; }
   sleep 0.1
 done
-say "Q5c server_exited_without_closing_partial=$EXIT_OK download=$(cat "$WORK/q5c-download.log" 2>/dev/null)"
+PARTIAL_ALIVE=0
+kill -0 "$PARTIAL_PID" 2>/dev/null && PARTIAL_ALIVE=1
+say "Q5c exited=$EXIT_OK partial_ready=$PARTIAL_READY partial_alive_at_exit=$PARTIAL_ALIVE download=$(cat "$WORK/q5c-download.log" 2>/dev/null)"
 wait "$DL_PID" 2>/dev/null
 kill "$PARTIAL_PID" 2>/dev/null
-if [ "$EXIT_OK" = "1" ]; then
+if [ "$EXIT_OK" = "1" ] && [ "$PARTIAL_READY" = "1" ] && [ "$PARTIAL_ALIVE" = "1" ]; then
   pass "Q5c lifetime stop exited despite held partial head"
 else
-  fail "Q5c server still alive 8s after 2000ms deadline with partial head held open"
+  fail "Q5c check (exited=$EXIT_OK ready=$PARTIAL_READY alive=$PARTIAL_ALIVE)"
 fi
-SRV_PID=""
+cleanup_server
+
+# ---------- Q5d: lifetime stop under fd exhaustion with many partial heads ----------
+say "== Q5d: --stop-after-ms exits under RLIMIT_NOFILE=64 with 48 partial heads =="
+cleanup_server
+SRV_LOG="$WORK/q5d-server.log"; : > "$SRV_LOG"
+launch_detached "$SRV_LOG" prlimit --nofile=64:64 "$BIN" "$FILE2G" 0 --stop-after-ms 2000 || fail "Q5d launch"
+SRV_PORT=""
+for _ in $(seq 1 100); do
+  SRV_PORT="$(awk '/^PORT /{print $2; exit}' "$SRV_LOG")"
+  [ -n "$SRV_PORT" ] && break
+  sleep 0.1
+done
+[ -n "$SRV_PORT" ] || fail "Q5d server start"
+PARTIAL_PIDS=""
+for i in $(seq 1 48); do
+  python3 -u "$WORK/partial_client.py" "$SRV_PORT" > "$WORK/q5d-partial-$i.log" 2>&1 &
+  PARTIAL_PIDS="$PARTIAL_PIDS $!"
+done
+READY_COUNT=0
+for _ in $(seq 1 50); do
+  READY_COUNT="$(grep -l 'partial head sent' "$WORK"/q5d-partial-*.log 2>/dev/null | wc -l)"
+  [ "$READY_COUNT" -ge 40 ] && break
+  sleep 0.1
+done
+EXIT_OK=0
+for _ in $(seq 1 80); do
+  kill -0 "$SRV_PID" 2>/dev/null || { EXIT_OK=1; break; }
+  sleep 0.1
+done
+say "Q5d exited=$EXIT_OK partial_ready_count=$READY_COUNT/48"
+for p in $PARTIAL_PIDS; do kill "$p" 2>/dev/null; done
+if [ "$EXIT_OK" = "1" ] && [ "$READY_COUNT" -ge 40 ]; then
+  pass "Q5d lifetime stop exited under fd exhaustion with partial heads held open"
+else
+  fail "Q5d check (exited=$EXIT_OK ready=$READY_COUNT)"
+fi
 cleanup_server
 
 say "== summary: failures=$FAILURES workdir=$WORK =="
