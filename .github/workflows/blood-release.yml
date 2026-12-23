@@ -218,11 +218,10 @@ jobs:
           ls -l "dist/$ASSET"
           sha256sum "dist/$ASSET"
           sudo apt-get update
-          sudo apt-get install -y qemu-user
-          command -v qemu-x86_64
-          qemu-x86_64 --version
-          env | grep -i qemu || true
-          actual=$(/usr/bin/qemu-x86_64 -cpu qemu64 "./dist/$ASSET" --version)
+          qemu_root=$(mktemp -d)
+          (cd "$qemu_root" && apt-get download qemu-user && dpkg -x qemu-user*.deb root)
+          "$qemu_root/root/usr/bin/qemu-x86_64" --version
+          actual=$("$qemu_root/root/usr/bin/qemu-x86_64" -cpu qemu64 "./dist/$ASSET" --version)
           if [ "$actual" != "$EXPECTED_VERSION" ]; then
             echo "generic build under qemu64 (no AVX2) printed '$actual', expected '$EXPECTED_VERSION'" >&2
             exit 1
