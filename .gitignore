@@ -36,6 +36,9 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 # blood store (blood/ package)
 .blood/
 
+# native binary downloaded by the npm postinstall step
+vendor/drop
+
 # bun build --compile temp files
 *.bun-build
 .vercel
