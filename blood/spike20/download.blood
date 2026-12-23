@@ -125,6 +125,7 @@ test "content disposition ascii" {
 test "content disposition utf8" {
     assert content_disposition("café.txt") == "attachment; filename=\"caf_.txt\"; filename*=UTF-8''caf%C3%A9.txt"
     assert content_disposition("naïve file (1).bin") == "attachment; filename=\"na_ve file (1).bin\"; filename*=UTF-8''na%C3%AFve%20file%20(1).bin"
+    assert content_disposition("a😀b.txt") == "attachment; filename=\"a_b.txt\"; filename*=UTF-8''a%F0%9F%98%80b.txt"
 }
 
 test "download head exact" {

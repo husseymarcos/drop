@@ -29,12 +29,29 @@ cleanup_server() {
 }
 trap cleanup_server EXIT
 
+wait_pid() { # $1=pidfile; succeeds when it names a live process
+  for _ in $(seq 1 100); do
+    if [ -s "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  return 1
+}
+
+launch_detached() { # $1=log file, rest = command; sets SRV_PID (pidfile raced safely)
+  local log="$1"; shift
+  rm -f "$WORK/server.pid"
+  setsid -f sh -c 'echo $$ >"$1"; shift; exec "$@"' sh "$WORK/server.pid" "$@" >>"$log" 2>&1 </dev/null
+  wait_pid "$WORK/server.pid" || return 1
+  SRV_PID="$(cat "$WORK/server.pid")"
+}
+
 start_server() { # $1=file $2..=extra args; sets SRV_PORT
   cleanup_server
   local log="$WORK/server.log"
   : > "$log"
-  setsid -f sh -c 'echo $$ >"$1"; shift; exec "$@"' sh "$WORK/server.pid" "$BIN" "$1" 0 ${2+"$@"} >>"$log" 2>&1 </dev/null
-  SRV_PID="$(cat "$WORK/server.pid")"
+  launch_detached "$log" "$BIN" "$1" 0 ${2+"$@"} || return 1
   SRV_PORT=""
   for _ in $(seq 1 100); do
     if SRV_PORT="$(awk '/^PORT /{print $2; exit}' "$log")"; then
@@ -50,14 +67,13 @@ start_server() { # $1=file $2..=extra args; sets SRV_PORT
 
 rss_kb() { awk '/^VmRSS:/{print $2}' "/proc/$1/status" 2>/dev/null || echo 0; }
 
-make_pattern_file() { # $1=path $2=size_in_mib
+make_pattern_file() { # $1=path $2=size_in_mib; position-dependent 32 KiB blocks
   python3 - "$1" "$2" <<'PYEOF'
-import sys
+import hashlib, sys
 path, mib = sys.argv[1], int(sys.argv[2])
-block = bytes(range(256)) * 4096
 with open(path, "wb") as f:
-    for _ in range(mib):
-        f.write(block)
+    for block in range(mib * 32):
+        f.write(hashlib.sha256(block.to_bytes(8, "little")).digest() * 1024)
 PYEOF
 }
 
@@ -134,6 +150,14 @@ except (ConnectionResetError, BrokenPipeError) as e:
     ended = type(e).__name__
 print(f"content_length={cl} got={got} seconds={time.time() - t0:.2f} ended={ended}")
 PYEOF
+  cat > "$WORK/partial_client.py" <<'PYEOF'
+import socket, sys, time
+port = int(sys.argv[1])
+s = socket.create_connection(("127.0.0.1", port))
+s.sendall(b"GET /file?down")
+print("partial head sent; holding socket open", flush=True)
+time.sleep(30)
+PYEOF
   cat > "$WORK/disconnect_client.py" <<'PYEOF'
 import socket, sys
 port = int(sys.argv[1])
@@ -194,8 +218,7 @@ make_pattern_file "$FILE256" 256
 cleanup_server
 STRACE_LOG="$WORK/strace.log"; : > "$STRACE_LOG"
 SRV_LOG="$WORK/server.log"; : > "$SRV_LOG"
-setsid -f sh -c 'echo $$ >"$1"; shift; exec "$@"' sh "$WORK/server.pid" strace -f -e trace=sendfile -o "$STRACE_LOG" "$BIN" "$FILE256" 0 >>"$SRV_LOG" 2>&1 </dev/null
-SRV_PID="$(cat "$WORK/server.pid")"
+launch_detached "$SRV_LOG" strace -f -e trace=sendfile -o "$STRACE_LOG" "$BIN" "$FILE256" 0 || fail "Q1 strace launch"
 SRV_PORT=""
 for _ in $(seq 1 100); do
   SRV_PORT="$(awk '/^PORT /{print $2; exit}' "$SRV_LOG")"
@@ -223,16 +246,29 @@ SHA512="$(sha256sum "$FILE512" | awk '{print $1}')"
 start_server "$FILE512" || fail "Q2 server start"
 PIDS=""
 for i in 1 2 3; do
-  curl -sS "http://127.0.0.1:$SRV_PORT/file?download=1" -o "$WORK/q2-$i.out" &
+  python3 -u "$WORK/slow_client.py" "$SRV_PORT" 1048576 0.01 "$WORK/q2-$i.out" > "$WORK/q2-$i.log" 2>&1 &
   PIDS="$PIDS $!"
 done
 sleep 1
+SIZES1=""
+for i in 1 2 3; do SIZES1="$SIZES1 $(stat -c%s "$WORK/q2-$i.out" 2>/dev/null || echo 0)"; done
+sleep 1
+SIZES2=""
+for i in 1 2 3; do SIZES2="$SIZES2 $(stat -c%s "$WORK/q2-$i.out" 2>/dev/null || echo 0)"; done
+say "Q2 download sizes at probe window: $SIZES1 -> $SIZES2 (of 536870912)"
+GROWING=1
+set -- $SIZES1; A1=$1; A2=$2; A3=$3
+set -- $SIZES2; B1=$1; B2=$2; B3=$3
+[ "$B1" -gt "$A1" ] && [ "$B2" -gt "$A2" ] && [ "$B3" -gt "$A3" ] || GROWING=0
 TIMES=""
+CODES_OK=1
 for _ in 1 2 3 4 5; do
-  T="$(curl -sS -o /dev/null -w '%{time_total}' "http://127.0.0.1:$SRV_PORT/")"
+  R="$(curl -sS -o /dev/null -w '%{http_code} %{time_total}' "http://127.0.0.1:$SRV_PORT/")"
+  CODE="${R%% *}"; T="${R##* }"
+  [ "$CODE" = "200" ] || CODES_OK=0
   TIMES="$TIMES $T"
 done
-say "Q2 page times (s):$TIMES"
+say "Q2 page times (s):$TIMES codes_ok=$CODES_OK still_transferring=$GROWING"
 Q2_OK=1
 for p in $PIDS; do wait "$p" || Q2_OK=0; done
 for i in 1 2 3; do
@@ -240,11 +276,11 @@ for i in 1 2 3; do
   [ "$S" = "$SHA512" ] || Q2_OK=0
 done
 MEDIAN="$(printf '%s\n' $TIMES | sort -n | sed -n 3p)"
-say "Q2 median page seconds=$MEDIAN downloads_ok=$Q2_OK"
-if [ "$Q2_OK" = "1" ] && python3 -c "exit(0 if float('$MEDIAN') < 1.0 else 1)"; then
-  pass "Q2 3 concurrent intact + median page ${MEDIAN}s < 1s"
+say "Q2 median page seconds=$MEDIAN downloads_ok=$Q2_OK codes_ok=$CODES_OK growing=$GROWING"
+if [ "$Q2_OK" = "1" ] && [ "$CODES_OK" = "1" ] && [ "$GROWING" = "1" ] && python3 -c "exit(0 if float('$MEDIAN') < 1.0 else 1)"; then
+  pass "Q2 3 concurrent intact + transferring during probes + median page ${MEDIAN}s < 1s"
 else
-  fail "Q2 concurrent/page check (ok=$Q2_OK median=$MEDIAN)"
+  fail "Q2 concurrent/page check (ok=$Q2_OK codes_ok=$CODES_OK growing=$GROWING median=$MEDIAN)"
 fi
 cleanup_server
 
@@ -315,11 +351,10 @@ fi
 # ---------- Q5b: in-process stop (lifetime) cuts downloads + exits ----------
 say "== Q5b: --stop-after-ms cuts downloads and exits the server =="
 cleanup_server
-STOP_MS="$(python3 -c "print(max(300, min(5000, int(1073741824 / max(int('${Q1_BPS:-1000000000}'), 1) * 1000))))")"
-say "Q5b stop-after-ms=$STOP_MS (half of 2 GiB at Q1 throughput)"
+STOP_MS=3000
+say "Q5b stop-after-ms=$STOP_MS with a rate-limited reader (1 MiB per 0.01s, ~21s for 2 GiB)"
 SRV_LOG="$WORK/q5b-server.log"; : > "$SRV_LOG"
-setsid -f sh -c 'echo $$ >"$1"; shift; exec "$@"' sh "$WORK/server.pid" "$BIN" "$FILE2G" 0 --stop-after-ms "$STOP_MS" >>"$SRV_LOG" 2>&1 </dev/null
-SRV_PID="$(cat "$WORK/server.pid")"
+launch_detached "$SRV_LOG" "$BIN" "$FILE2G" 0 --stop-after-ms "$STOP_MS" || fail "Q5b launch"
 SRV_PORT=""
 for _ in $(seq 1 100); do
   SRV_PORT="$(awk '/^PORT /{print $2; exit}' "$SRV_LOG")"
@@ -327,7 +362,7 @@ for _ in $(seq 1 100); do
   sleep 0.1
 done
 [ -n "$SRV_PORT" ] || fail "Q5b server start"
-python3 "$WORK/fast_client.py" "$SRV_PORT" "$WORK/q5b-counter" > "$WORK/q5b-client.log" 2>&1 &
+python3 -u "$WORK/slow_client.py" "$SRV_PORT" 1048576 0.01 "$WORK/q5b.out" > "$WORK/q5b-client.log" 2>&1 &
 CLIENT_PID=$!
 wait "$CLIENT_PID" 2>/dev/null
 say "Q5b client: $(cat "$WORK/q5b-client.log")"
@@ -344,6 +379,38 @@ if [ -n "$GOT5B" ] && [ -n "$GOTB" ] && [ "$GOTB" -lt 2147483648 ] && python3 -c
   pass "Q5b lifetime stop (${STOP_MS}ms) cut client at ${GOT5B}s truncated=$GOTB and server exited"
 else
   fail "Q5b lifetime stop (stop_ms=$STOP_MS client_secs=$GOT5B got=$GOTB exited=$EXIT_OK)"
+fi
+SRV_PID=""
+cleanup_server
+
+# ---------- Q5c: lifetime stop with a partial head held open (S1 regression) ----------
+say "== Q5c: --stop-after-ms exits even with a partial request head held open =="
+cleanup_server
+SRV_LOG="$WORK/q5c-server.log"; : > "$SRV_LOG"
+launch_detached "$SRV_LOG" "$BIN" "$FILE2G" 0 --stop-after-ms 2000 || fail "Q5c launch"
+SRV_PORT=""
+for _ in $(seq 1 100); do
+  SRV_PORT="$(awk '/^PORT /{print $2; exit}' "$SRV_LOG")"
+  [ -n "$SRV_PORT" ] && break
+  sleep 0.1
+done
+[ -n "$SRV_PORT" ] || fail "Q5c server start"
+python3 -u "$WORK/fast_client.py" "$SRV_PORT" "$WORK/q5c-counter" > "$WORK/q5c-download.log" 2>&1 &
+DL_PID=$!
+python3 -u "$WORK/partial_client.py" "$SRV_PORT" > "$WORK/q5c-partial.log" 2>&1 &
+PARTIAL_PID=$!
+EXIT_OK=0
+for _ in $(seq 1 80); do
+  kill -0 "$SRV_PID" 2>/dev/null || { EXIT_OK=1; break; }
+  sleep 0.1
+done
+say "Q5c server_exited_without_closing_partial=$EXIT_OK download=$(cat "$WORK/q5c-download.log" 2>/dev/null)"
+wait "$DL_PID" 2>/dev/null
+kill "$PARTIAL_PID" 2>/dev/null
+if [ "$EXIT_OK" = "1" ]; then
+  pass "Q5c lifetime stop exited despite held partial head"
+else
+  fail "Q5c server still alive 8s after 2000ms deadline with partial head held open"
 fi
 SRV_PID=""
 cleanup_server
