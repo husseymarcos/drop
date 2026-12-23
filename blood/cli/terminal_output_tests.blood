@@ -61,13 +61,25 @@ test "live status log clears and redraws countdown" {
     }
 }
 
-test "ticker before start renders countdown then stops on cancel" {
+test "ticker cancelled during sleep does not redraw" {
     provide { std.sys.Clock.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
         std.sys.Stdio.Capture.set_tty(true)
         let source = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move source)
-        source.cancel()
-        tick_until(300000000000, source.token())
+        scope {
+            let task = fork {
+                tick_until(300000000000, source.token())
+                0u64
+            }
+            let _waited = try {
+                std.tasks.sleep(std.time.millis(10))?
+                0u64
+            } catch {
+                std.tasks.Cancelled { .. } => 1u64
+            }
+            source.cancel()
+            let _joined = std.tasks.Task.join_ok(move task)
+        }
         assert std.sys.Stdio.Capture.stdout_text()? == ""
     }
 }

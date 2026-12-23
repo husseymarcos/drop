@@ -94,11 +94,10 @@ pub fn wait_for_stop(
 priv struct LiveKeysState {
     mode: Option<std.sys.TtyMode>,
     poller: Option<std.sys.Poller>,
-    registered: bool,
 }
 
 priv fn live_keys_empty() -> LiveKeysState {
-    LiveKeysState { mode: .None, poller: .None, registered: false }
+    LiveKeysState { mode: .None, poller: .None }
 }
 
 @inline
@@ -123,7 +122,7 @@ priv fn live_keys_take_mode(
 @inline
 priv fn live_keys_needs_poller(state: std.sync.Shared<std.sync.Mutex<LiveKeysState>>) -> bool {
     std.sync.Shared.with_mutex<LiveKeysState, bool>(state, |mut s: LiveKeysState| -> bool {
-        s.poller.is_none() || !s.registered
+        s.poller.is_none()
     })
 }
 
@@ -134,7 +133,6 @@ priv fn live_keys_store_poller(
 ) {
     std.sync.Shared.with_mutex<LiveKeysState, ()>(state, |mut s: LiveKeysState| {
         s.poller = .Some(poller)
-        s.registered = true
     })
 }
 
@@ -169,7 +167,7 @@ priv fn live_enter_raw(
 
 priv fn live_exit_raw(
     state: std.sync.Shared<std.sync.Mutex<LiveKeysState>>,
-) -> () needs { std.sys.Fs, std.sys.Tty } fails { std.sys.IoError } {
+) -> () needs { std.sys.Fs, std.sys.Poll, std.sys.Tty } fails { std.sys.IoError } {
     let saved = live_keys_take_mode(state)
     let .Some(mode) = saved else {
         return ()
@@ -177,6 +175,10 @@ priv fn live_exit_raw(
     let fd = std.sys.Fs.open("/dev/stdin", std.sys.OpenHow.Read)?
     errdefer std.sys.Fs.close_quiet(move fd)
     std.sys.Tty.restore(fd, mode)?
+    let taken = live_keys_take_poller(state)
+    if taken is .Some(poller) {
+        std.sys.Poll.close(mut poller)?
+    }
     std.sys.Fs.close_quiet(move fd)
 }
 

@@ -114,6 +114,9 @@ pub fn tick_until(
         if cancelled {
             return ()
         }
+        if token.is_cancelled() {
+            return ()
+        }
         let failed = try {
             render_countdown(expires_at_ns)?
             false
