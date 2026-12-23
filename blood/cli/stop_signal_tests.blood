@@ -251,12 +251,6 @@ test "stop resolves on sigterm and closes watcher" {
         Keyboard.TestControl.set_tty(false)
         let reason = scope {
             let task = fork {
-                let _slept = try {
-                    std.tasks.sleep(std.time.millis(1))?
-                    0u64
-                } catch {
-                    std.tasks.Cancelled { .. } => 1u64
-                }
                 std.sys.Signals.Test.inject(std.sys.Signal.Term)
                 0u64
             }
@@ -274,12 +268,6 @@ test "stop resolves on sigint" {
         Keyboard.TestControl.set_tty(false)
         let reason = scope {
             let task = fork {
-                let _slept = try {
-                    std.tasks.sleep(std.time.millis(1))?
-                    0u64
-                } catch {
-                    std.tasks.Cancelled { .. } => 1u64
-                }
                 std.sys.Signals.Test.inject(std.sys.Signal.Int)
                 0u64
             }
