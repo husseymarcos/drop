@@ -139,9 +139,9 @@ SHA-256 against the release's `checksums.txt`, smoke-runs `--version`,
 and only then installs it — the same discipline as `install.sh`. In a
 source checkout (`src/` or `.git` present at the package root, neither
 of which the packed tarball contains) the postinstall skips the
-download instead, so `bun install` in a checkout works offline and
-before the checkout's version is tagged; the packed package always
-downloads.
+download instead, so `bun install` in a checkout does not need the
+checkout's version tagged yet (dependency fetches aside); the packed
+package always downloads.
 Platform mapping and failure wording mirror `install.sh`:
 `drop-darwin-arm64`, `drop-linux-x64`, and `drop-linux-arm64` are
 supported (a Rosetta-translated `darwin-x64` host gets the arm64
