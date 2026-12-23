@@ -77,7 +77,7 @@ priv fn describe(candidates: [Candidate]) -> str {
 /// Picks the LAN address to print for the drop link: an explicit IPv4 `--host` as given,
 /// else the named interface's address, else the highest-scoring non-loopback,
 /// non-link-local IPv4 address, else `localhost`.
-priv fn pick_lan_address(interfaces: [ifaddrs.Interface], preference: Option<str>) -> str fails { PickError } {
+pub fn pick_lan_address(interfaces: [ifaddrs.Interface], preference: Option<str>) -> str fails { PickError } {
     if preference is .Some(pref) && is_ipv4_literal(pref) {
         return pref.clone()
     }

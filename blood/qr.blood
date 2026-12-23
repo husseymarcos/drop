@@ -744,3 +744,7 @@ priv fn render_unicode_compact(g: Grid) -> str {
     }
     out
 }
+
+pub fn render_qr(url: str) -> str fails { Error } {
+    render_unicode_compact(encode(url)?)
+}

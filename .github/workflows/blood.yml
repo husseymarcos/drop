@@ -86,3 +86,11 @@ jobs:
           fi
           test "$(blood/drop -v)" = "$expected"
           echo "drop --version -> $actual"
+
+      - name: Setup Bun for contract tests
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Contract tests (sending)
+        run: DROP_BIN="$PWD/blood/drop" bun test tests/contract/cli.test.ts tests/contract/download.test.ts tests/contract/folder.test.ts tests/contract/lifecycle.test.ts
