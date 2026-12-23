@@ -47,6 +47,20 @@ launch_detached() { # $1=log file, rest = command; sets SRV_PID (pidfile raced s
   SRV_PID="$(cat "$WORK/server.pid")"
 }
 
+launch_with_code() { # $1=log file $2=exit-code file, rest = command; sets SRV_PID
+  local log="$1" code="$2"; shift 2
+  rm -f "$code"
+  SPIKE_EXIT_CODE="$code" launch_detached "$log" sh -c '"$@"; echo $? > "$SPIKE_EXIT_CODE"' sh "$@"
+}
+
+wait_exit_code() { # $1=code file; echoes exit code once recorded (empty after ~5s)
+  for _ in $(seq 1 50); do
+    [ -s "$1" ] && { cat "$1"; return 0; }
+    sleep 0.1
+  done
+  echo ""
+}
+
 start_server() { # $1=file $2..=extra args; sets SRV_PORT
   cleanup_server
   local log="$WORK/server.log"
@@ -388,7 +402,7 @@ cleanup_server
 say "== Q5c: --stop-after-ms exits even with a partial request head held open =="
 cleanup_server
 SRV_LOG="$WORK/q5c-server.log"; : > "$SRV_LOG"
-launch_detached "$SRV_LOG" "$BIN" "$FILE2G" 0 --stop-after-ms 2000 || fail "Q5c launch"
+launch_with_code "$SRV_LOG" "$WORK/q5c-exit-code" "$BIN" "$FILE2G" 0 --stop-after-ms 2000 || fail "Q5c launch"
 SRV_PORT=""
 for _ in $(seq 1 100); do
   SRV_PORT="$(awk '/^PORT /{print $2; exit}' "$SRV_LOG")"
@@ -412,13 +426,14 @@ for _ in $(seq 1 80); do
 done
 PARTIAL_ALIVE=0
 kill -0 "$PARTIAL_PID" 2>/dev/null && PARTIAL_ALIVE=1
-say "Q5c exited=$EXIT_OK partial_ready=$PARTIAL_READY partial_alive_at_exit=$PARTIAL_ALIVE download=$(cat "$WORK/q5c-download.log" 2>/dev/null)"
+SRV_CODE="$(wait_exit_code "$WORK/q5c-exit-code")"
+say "Q5c exited=$EXIT_OK code=$SRV_CODE partial_ready=$PARTIAL_READY partial_alive_at_exit=$PARTIAL_ALIVE download=$(cat "$WORK/q5c-download.log" 2>/dev/null)"
 wait "$DL_PID" 2>/dev/null
 kill "$PARTIAL_PID" 2>/dev/null
-if [ "$EXIT_OK" = "1" ] && [ "$PARTIAL_READY" = "1" ] && [ "$PARTIAL_ALIVE" = "1" ]; then
-  pass "Q5c lifetime stop exited despite held partial head"
+if [ "$EXIT_OK" = "1" ] && [ "$SRV_CODE" = "0" ] && [ "$PARTIAL_READY" = "1" ] && [ "$PARTIAL_ALIVE" = "1" ]; then
+  pass "Q5c lifetime stop exited (code 0) despite held partial head"
 else
-  fail "Q5c check (exited=$EXIT_OK ready=$PARTIAL_READY alive=$PARTIAL_ALIVE)"
+  fail "Q5c check (exited=$EXIT_OK code=$SRV_CODE ready=$PARTIAL_READY alive=$PARTIAL_ALIVE)"
 fi
 cleanup_server
 
@@ -426,7 +441,7 @@ cleanup_server
 say "== Q5d: --stop-after-ms exits under RLIMIT_NOFILE=64 with 48 partial heads =="
 cleanup_server
 SRV_LOG="$WORK/q5d-server.log"; : > "$SRV_LOG"
-launch_detached "$SRV_LOG" prlimit --nofile=64:64 "$BIN" "$FILE2G" 0 --stop-after-ms 2000 || fail "Q5d launch"
+launch_with_code "$SRV_LOG" "$WORK/q5d-exit-code" prlimit --nofile=64:64 "$BIN" "$FILE2G" 0 --stop-after-ms 2000 || fail "Q5d launch"
 SRV_PORT=""
 for _ in $(seq 1 100); do
   SRV_PORT="$(awk '/^PORT /{print $2; exit}' "$SRV_LOG")"
@@ -450,12 +465,13 @@ for _ in $(seq 1 80); do
   kill -0 "$SRV_PID" 2>/dev/null || { EXIT_OK=1; break; }
   sleep 0.1
 done
-say "Q5d exited=$EXIT_OK partial_ready_count=$READY_COUNT/48"
+SRV_CODE="$(wait_exit_code "$WORK/q5d-exit-code")"
+say "Q5d exited=$EXIT_OK code=$SRV_CODE partial_ready_count=$READY_COUNT/48"
 for p in $PARTIAL_PIDS; do kill "$p" 2>/dev/null; done
-if [ "$EXIT_OK" = "1" ] && [ "$READY_COUNT" -ge 40 ]; then
-  pass "Q5d lifetime stop exited under fd exhaustion with partial heads held open"
+if [ "$EXIT_OK" = "1" ] && [ "$SRV_CODE" = "0" ] && [ "$READY_COUNT" -ge 40 ]; then
+  pass "Q5d lifetime stop exited (code 0) under fd exhaustion with partial heads held open"
 else
-  fail "Q5d check (exited=$EXIT_OK ready=$READY_COUNT)"
+  fail "Q5d check (exited=$EXIT_OK code=$SRV_CODE ready=$READY_COUNT)"
 fi
 cleanup_server
 
