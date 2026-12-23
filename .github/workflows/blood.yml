@@ -2,9 +2,9 @@ name: Blood
 
 on:
   push:
-    branches: [blood-rewrite]
+    branches: [main]
   pull_request:
-    branches: [blood-rewrite]
+    branches: [main]
 
 permissions:
   contents: read
