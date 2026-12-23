@@ -1,0 +1,33 @@
+namespace drop
+
+test "derives a human-readable size label" {
+    let drop = Drop {
+        address: .Slug { value: "x" },
+        file_name: "f.txt",
+        file_size: 1536u64,
+        mime_type: "text/plain",
+        content: DropContent { file_name: "f.txt", mime_type: "text/plain", size: 1u64, bytes: [97u8] },
+        expires_at: std.time.Timestamp { ns: 60000 },
+    }
+    assert drop.size_label() == "1.5 KB"
+}
+
+test "formats bytes" {
+    assert format_bytes(0u64) == "0 Bytes"
+    assert format_bytes(1u64) == "1 Bytes"
+    assert format_bytes(512u64) == "512 Bytes"
+    assert format_bytes(1023u64) == "1023 Bytes"
+    assert format_bytes(1024u64) == "1 KB"
+    assert format_bytes(1536u64) == "1.5 KB"
+    assert format_bytes(1048576u64) == "1 MB"
+    assert format_bytes(1234567u64) == "1.18 MB"
+    assert format_bytes(1073741824u64) == "1 GB"
+    assert format_bytes(1610612736u64) == "1.5 GB"
+}
+
+test "paths for addresses" {
+    assert DropAddress.Root.path() == "/"
+    assert DropAddress.Slug { value: "brave-otter-k7m2q9xd" }.path() == "/brave-otter-k7m2q9xd"
+    assert root_address().path() == "/"
+    assert slug_address("abc").path() == "/abc"
+}

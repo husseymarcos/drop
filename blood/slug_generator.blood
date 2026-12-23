@@ -1,0 +1,27 @@
+namespace drop
+
+/// Two readable words plus an 8-character token over
+/// `23456789abcdefghjkmnpqrstuvwxyz` (no `0`, `1`, `l` or `o`, so slugs
+/// survive being read aloud). Every pick goes through `std.rand.below`,
+/// which draws from `std.sys.Random` and rejects out-of-range words, so
+/// indices and token characters are uniform with no modulo bias.
+@derive(Copy)
+pub struct SlugGenerator {}
+
+pub fn SlugGenerator.new() -> SlugGenerator {
+    SlugGenerator {}
+}
+
+priv const TOKEN_ALPHABET: str = "23456789abcdefghjkmnpqrstuvwxyz"
+priv const TOKEN_LENGTH: u64 = 8u64
+
+pub fn SlugGenerator.next(g: SlugGenerator) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let adj: str = ADJECTIVES[std.rand.below(std.rand.Bound(ADJECTIVES.len()))?].clone()
+    let noun: str = NOUNS[std.rand.below(std.rand.Bound(NOUNS.len()))?].clone()
+    let token: str = ""
+    for _i in 0..TOKEN_LENGTH {
+        let idx: u64 = std.rand.below(std.rand.Bound(TOKEN_ALPHABET.len()))?
+        token.push(TOKEN_ALPHABET[idx..idx + 1u64])
+    }
+    "$adj-$noun-$token"
+}

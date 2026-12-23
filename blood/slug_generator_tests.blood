@@ -1,0 +1,93 @@
+namespace drop
+
+pub struct MovingRandomState {
+    rng: std.rand.Rng,
+    buf: Vec<u8>,
+    pos: u64,
+}
+
+pub layer drop.MovingRandom: std.sys.Random {
+    let state: std.sync.Shared<std.sync.Mutex<MovingRandomState>> =
+        std.sync.Shared.new_mutex<MovingRandomState>(
+            MovingRandomState { rng: std.rand.seeded(42u64), buf: [], pos: 0u64 },
+        )
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let out: Vec<u8> = Vec.with_capacity<u8>(n)
+            for _i in 0..n {
+                if s.pos >= s.buf.len() {
+                    let w: u64 = s.rng.next()
+                    s.buf = []
+                    s.pos = 0u64
+                    for j in 0..8u64 {
+                        s.buf.push((w >> (56u64 - 8u64 * j)).to_u8())
+                    }
+                }
+                out.push(s.buf[s.pos])
+                s.pos = s.pos + 1u64
+            }
+            out
+        }
+    }
+}
+
+priv fn contains_word(words: [str], word: str) -> bool {
+    for w in words {
+        if w == word {
+            return true
+        }
+    }
+    false
+}
+
+priv fn token_ok(token: str) -> bool {
+    if token.len() != 8u64 {
+        return false
+    }
+    let alphabet = "23456789abcdefghjkmnpqrstuvwxyz"
+    for i in 0..8u64 {
+        if !alphabet.contains(token[i..i + 1u64]) {
+            return false
+        }
+    }
+    true
+}
+
+test "pairs two readable words with a random 8-character token" {
+    provide { drop.MovingRandom } {
+        let slug = SlugGenerator.new().next()?
+        let parts = slug.split("-")
+        assert parts.len() >= 3u64
+        let token = parts[parts.len() - 1u64]
+        let noun = slug[parts[0].len() + 1u64..slug.len() - token.len() - 1u64]
+        assert contains_word(ADJECTIVES, parts[0])
+        assert contains_word(NOUNS, noun)
+        assert token_ok(token)
+    }
+}
+
+test "creates URL-safe identifiers" {
+    provide { drop.MovingRandom } {
+        let generator = SlugGenerator.new()
+        for _i in 0..20u64 {
+            let slug = generator.next()?
+            for i in 0..slug.len() {
+                let c = slug[i..i + 1u64]
+                assert c == "-" || ("abcdefghijklmnopqrstuvwxyz0123456789").contains(c)
+            }
+        }
+    }
+}
+
+test "draws the token from a large space so slugs are hard to guess" {
+    provide { drop.MovingRandom } {
+        let generator = SlugGenerator.new()
+        let tokens: Set<str> = Set.new()
+        for _i in 0..5000u64 {
+            let slug = generator.next()?
+            let parts = slug.split("-")
+            tokens.insert(parts[parts.len() - 1u64].clone())
+        }
+        assert tokens.len() == 5000u64
+    }
+}
