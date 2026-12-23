@@ -27,19 +27,23 @@ pub fn show(
     address: DropAddress,
     wants_download: bool,
 ) -> ShowOutcome needs { std.sys.Clock } {
-    let (found, expired) = ledger_lookup(ledger, address)
-    match found {
-        .Some(drop) => {
+    let (meta, expired) = ledger.with_mutex { l => DropLedger.resolve_meta(l, address.clone()) }
+    match meta {
+        .Some(meta) => {
             if !wants_download {
-                .Page(download_page_response(drop))
+                .Page(download_page_response(meta))
             } else {
-                .Download(DownloadPlan {
-                    file_name: drop.file_name.clone(),
-                    mime_type: drop.mime_type.clone(),
-                    size: drop.file_size,
-                    source: drop.content.source.clone(),
-                    log_message: "Download started: ${drop.file_name}",
-                })
+                let source = ledger.with_mutex { l => DropLedger.resolve_source(l, address) }
+                match source {
+                    .Some(source) => .Download(DownloadPlan {
+                        file_name: meta.file_name.clone(),
+                        mime_type: meta.mime_type.clone(),
+                        size: meta.file_size,
+                        source: source,
+                        log_message: "Download started: ${meta.file_name}",
+                    }),
+                    .None => .Page(expired_response()),
+                }
             }
         },
         .None => {
@@ -52,21 +56,14 @@ pub fn show(
     }
 }
 
-priv fn ledger_lookup(
-    ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
-    address: DropAddress,
-) -> (Option<Drop>, bool) needs { std.sys.Clock } {
-    ledger.with_mutex { mut l => (DropLedger.resolve(l, address), DropLedger.has_expired(l, address)) }
-}
-
-priv fn download_page_response(drop: Drop) -> PageResponse {
+priv fn download_page_response(meta: CreatedDrop) -> PageResponse {
     let html: str = render_template(
         .Download,
         TemplateContext {
-            filename: .Some(drop.file_name.clone()),
-            size: .Some(drop.size_label()),
-            path: .Some(drop.address.path()),
-            expires_at: .Some(format_iso8601(drop.expires_at)),
+            filename: .Some(meta.file_name.clone()),
+            size: .Some(format_bytes(meta.file_size)),
+            path: .Some(meta.address.path()),
+            expires_at: .Some(format_iso8601(meta.expires_at)),
         },
     )
     html_response(html, 200)

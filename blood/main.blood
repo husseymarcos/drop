@@ -25,7 +25,11 @@ priv fn run_cli() -> u8 needs { std.sys.Host, std.sys.FsSys, std.tasks.Tasks, dr
         drop.args_parser.Parsed.Error(message) => report_error(message),
         drop.args_parser.Parsed.Config(config) => {
             if config.mode == drop.args_parser.Mode.Receive {
-                report_error(receive_unavailable_message())
+                if config.alias is .Some(_) {
+                    report_error(alias_unavailable_message())
+                } else {
+                    receive(config)
+                }
             } else if config.alias is .Some(_) {
                 report_error(alias_unavailable_message())
             } else {
@@ -104,7 +108,63 @@ priv fn share(config: drop.args_parser.Config) -> u8 needs { std.sys.Host, std.s
         std.sync.Shared.release_mutex(move activity)
         return report_error("Failed to write the share link")
     }
-    run_share(bound, ledger, activity, duration, span_ns, move watcher)
+    let server_cfg: DropServerConfig = server_config(false, wall_expiry(span_ns), config.max_upload_bytes, span_ns, move base_url)
+    run_share(bound, ledger, activity, duration, span_ns, server_cfg, move watcher)
+}
+
+priv fn receive(config: drop.args_parser.Config) -> u8 needs { std.sys.Host, std.sys.FsSys, std.tasks.Tasks, drop.cli.Keyboard, ifaddrs.Host } {
+    let interfaces = match list_interfaces() {
+        .Ok(xs) => xs,
+        .Err(m) => return report_error(m),
+    }
+    let advertised_host: str = match pick_advertised(interfaces, config.host) {
+        .Ok(h) => h,
+        .Err(m) => return report_error(m),
+    }
+    let ledger_plain = match new_ledger() {
+        .Ok(l) => l,
+        .Err(m) => return report_error(m),
+    }
+    let bound = match bind_for(config.port) {
+        .Ok(b) => b,
+        .Err(m) => return report_error(m),
+    }
+    let span_ns: u64 = duration_ns(config.duration_ms)
+    let duration: std.time.Duration = std.time.nanos(span_ns)
+    let ledger: std.sync.Shared<std.sync.Mutex<DropLedger>> = std.sync.Shared.new_mutex<DropLedger>(move ledger_plain)
+    let activity: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    let base_url: str = server_url(advertised_host, bound.port)
+    let urls: drop.cli.ShareUrls = drop.cli.build_share_urls(.None, base_url, "/", false)
+    let watcher = match open_stop_watcher() {
+        .Ok(w) => w,
+        .Err(m) => {
+            close_bound(move bound)
+            std.sync.Shared.release_mutex(move ledger)
+            std.sync.Shared.release_mutex(move activity)
+            return report_error(m)
+        },
+    }
+    let qr_text: str = match qr_for(urls.lan_url) {
+        .Ok(q) => q,
+        .Err(m) => {
+            close_watcher_quiet(move watcher)
+            close_bound(move bound)
+            std.sync.Shared.release_mutex(move ledger)
+            std.sync.Shared.release_mutex(move activity)
+            return report_error(m)
+        },
+    }
+    let title: str = "Receiving files (up to ${format_bytes(config.max_upload_bytes)} per upload)"
+    let card: str = drop.cli.render_share_card(title, urls, qr_text)
+    if !write_stdout("$card\n") {
+        close_watcher_quiet(move watcher)
+        close_bound(move bound)
+        std.sync.Shared.release_mutex(move ledger)
+        std.sync.Shared.release_mutex(move activity)
+        return report_error("Failed to write the share link")
+    }
+    let server_cfg: DropServerConfig = server_config(true, wall_expiry(span_ns), config.max_upload_bytes, span_ns, move base_url)
+    run_share(bound, ledger, activity, duration, span_ns, server_cfg, move watcher)
 }
 
 priv fn run_share(
@@ -113,10 +173,10 @@ priv fn run_share(
     move activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
     duration: std.time.Duration,
     span_ns: u64,
+    server_cfg: DropServerConfig,
     move watcher: std.sys.SignalWatcher,
 ) -> u8 needs { std.sys.Host, std.tasks.Tasks, drop.cli.Keyboard } {
     let expires_mono: u64 = monotonic_deadline(span_ns)
-    let server_cfg: DropServerConfig = server_config(false, wall_expiry(span_ns))
     let status: drop.cli.LiveStatus = drop.cli.LiveStatus.new(expires_mono)
     let cancel_source = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move cancel_source)
@@ -204,7 +264,7 @@ priv fn serve_entry_from(
     move ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
     move activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
     config: DropServerConfig,
-) -> Option<str> needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.tasks.Tasks, std.sys.Clock } {
+) -> Option<str> needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
     let fd = try { ch.recv()? } catch { std.sync.ChannelClosed { .. } => {
         release_stop_signal(move stop)
         std.sync.Shared.release_mutex(move ledger)
@@ -220,7 +280,7 @@ priv fn serve_entry(
     move ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
     move activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
     config: DropServerConfig,
-) -> Option<str> needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.tasks.Tasks, std.sys.Clock } {
+) -> Option<str> needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
     let failed: Option<str> = try {
         serve(move bound, ledger, activity, config)?
         .None
@@ -399,10 +459,6 @@ priv fn goodbye_for(reason: drop.cli.StopReason) -> str {
     }
 }
 
-priv fn receive_unavailable_message() -> str {
-    "drop receive is not available in the Blood build yet"
-}
-
 priv fn alias_unavailable_message() -> str {
     "--alias is not available in the Blood build yet"
 }
@@ -470,8 +526,7 @@ test "goodbye messages match the reference" {
     assert goodbye_for(drop.cli.StopReason.Quit) == "Stopped. The link no longer works."
 }
 
-test "unavailable messages name the Blood build" {
-    assert receive_unavailable_message() == "drop receive is not available in the Blood build yet"
+test "unavailable alias message names the Blood build" {
     assert alias_unavailable_message() == "--alias is not available in the Blood build yet"
 }
 
