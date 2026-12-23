@@ -20,7 +20,7 @@ priv fn tmp_cleanup(path: str) needs { std.sys.Fs } {
 }
 
 test "serves a single file from disk without reading it up front" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test } {
         let path = tmp_file("dropfile", "root.txt")?
         std.sys.Fs.write(path, std.bytes.of_str("root file"))?
         let content = load_file(path)?
@@ -30,31 +30,78 @@ test "serves a single file from disk without reading it up front" {
         match content.source {
             .FileNear { path: p } => assert p == path,
             .BytesNear { bytes: _b } => assert false,
-            .FolderNear => assert false,
+            .FolderNear { entries: _entries, modified_at: _modified_at } => assert false,
         }
         tmp_cleanup(path)
     }
 }
 
-test "loading a directory fails until tar streaming lands" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let path = tmp_dir("dropdir")?
-        let failed = try {
-            load_file(path)?
-            false
-        } catch { std.sys.IoError { kind } => kind == .IsDir }
-        assert failed
-        tmp_cleanup(path)
+test "streams a directory recursively as a single archive" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test } {
+        let root = tmp_dir("drop30dir")?
+        let nested: str = std.path.join(root, "nested")
+        std.sys.Fs.make_dir_all(nested)?
+        std.sys.Fs.write(std.path.join(root, "root.txt"), std.bytes.of_str("root file"))?
+        std.sys.Fs.write(std.path.join(nested, "nested.txt"), std.bytes.of_str("nested file"))?
+        let content = load_file(root)?
+        assert content.file_name == "drop29-drop30dir.tar"
+        assert content.mime_type == "application/x-tar"
+        let (archive_entries, modified_at) = match content.source.clone() {
+            .FolderNear { entries, modified_at } => (entries, modified_at),
+            .FileNear { path: _p } => fail std.sys.io(.Invalid, root),
+            .BytesNear { bytes: _b } => fail std.sys.io(.Invalid, root),
+        }
+        let archive = collect_tar(move archive_entries, modified_at)?
+        assert archive.len() == content.size
+        let parsed = parse_tar(archive)?
+        assert parsed.len() == 2
+        assert parsed_text(parsed, "root.txt")? == "root file"
+        assert parsed_text(parsed, "nested/nested.txt")? == "nested file"
+        let _removed = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "includes every file from wide and deep folders and skips symbolic links" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test } {
+        let root = tmp_dir("drop30tree")?
+        let expected: Vec<str> = []
+        for folder in 0..40u64 {
+            let relative: str = "d${folder}/inner/deeper"
+            std.sys.Fs.make_dir_all(std.path.join(root, relative))?
+            for file in 0..5u64 {
+                let rel_path: str = "${relative}/${file}.txt"
+                std.sys.Fs.write(std.path.join(root, rel_path), std.bytes.of_str("${folder}-${file}"))?
+                expected.push(rel_path)
+            }
+        }
+        std.sys.Fs.symlink(std.path.join(root, "d0"), std.path.join(root, "linked"))?
+        let content = load_file(root)?
+        let (archive_entries, modified_at) = match content.source.clone() {
+            .FolderNear { entries, modified_at } => (entries, modified_at),
+            .FileNear { path: _p } => fail std.sys.io(.Invalid, root),
+            .BytesNear { bytes: _b } => fail std.sys.io(.Invalid, root),
+        }
+        let archive = collect_tar(move archive_entries, modified_at)?
+        assert archive.len() == content.size
+        let parsed = parse_tar(archive)?
+        assert parsed.len() == expected.len()
+        for i in 0..expected.len() {
+            let want: str = expected.get_cloned(i) ?? ""
+            assert parsed_has(parsed, want)
+        }
+        assert !parsed_has(parsed, "linked/inner/deeper/0.txt")
+        assert parsed_text(parsed, "d39/inner/deeper/4.txt")? == "39-4"
+        let _removed = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
     }
 }
 
 test "loading a missing file fails with not found" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test } {
         let path = tmp_file("dropgone", "gone.txt")?
         let failed = try {
             load_file(path)?
             false
-        } catch { std.sys.IoError { kind } => kind == .NotFound }
+        } catch { std.sys.IoError { kind } => kind == .NotFound, _ => ? }
         assert failed
         tmp_cleanup(path)
     }
