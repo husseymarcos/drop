@@ -219,17 +219,20 @@ jobs:
           sha256sum "dist/$ASSET"
           sudo apt-get update
           sudo apt-get install -y qemu-user
-          actual=$(qemu-x86_64 -cpu qemu64 "./dist/$ASSET" --version)
+          command -v qemu-x86_64
+          qemu-x86_64 --version
+          env | grep -i qemu || true
+          actual=$(/usr/bin/qemu-x86_64 -cpu qemu64 "./dist/$ASSET" --version)
           if [ "$actual" != "$EXPECTED_VERSION" ]; then
             echo "generic build under qemu64 (no AVX2) printed '$actual', expected '$EXPECTED_VERSION'" >&2
             exit 1
           fi
           echo "qemu64 (no AVX2) smoke ok: $actual"
 
-      # Temporary diagnostic (issue #53): capture the exact binary the qemu step ran.
-      # Remove once the qemu smoke passes in CI.
+      # Forensics (issue #53): if the qemu smoke fails, upload the exact binary it ran
+      # so the failure can be reproduced outside CI.
       - name: Upload binary for qemu diagnosis
-        if: matrix.qemu && always()
+        if: matrix.qemu && failure()
         uses: actions/upload-artifact@v4
         with:
           name: drop-linux-x64-diagnosis
