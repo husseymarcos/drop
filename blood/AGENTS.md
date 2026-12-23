@@ -105,6 +105,12 @@ and `blood/package.blood`. The source of truth is `../package.json`. `./check-ve
 (from the repo root: `blood/check-version.sh`) compares all three and exits 1 when they differ;
 CI runs it. When bumping the version, change `package.json` and both Blood copies together.
 
+## Releasing
+
+`.github/workflows/blood-release.yml` builds and publishes the native binary (tag push
+`v<version>`, or a dispatch dry run / prerelease). See `../docs/blood-release.md` for triggers,
+platform limits, and the maintainer cutover steps. Do not edit `src/` for a release.
+
 ## Layout and rules
 
 - `package.blood` — manifest (`name: "drop"`, `entry: "drop.main"`).
