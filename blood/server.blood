@@ -370,8 +370,9 @@ priv fn log_activity(activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>, messag
 
 /// Streams one download under its exact `Content-Length`: files are opened
 /// fresh and sent with `sendfile` in bounded chunks, bytes in memory are
-/// written straight out. The connection closes right after, so a file
-/// that shrank or vanished ends short — never padded, never a success.
+/// written straight out, folders stream as a pre-sized tar in batches.
+/// The connection closes right after, so a file that shrank or vanished
+/// ends short — never padded past its slot, never a success.
 priv fn stream_download(
     conn: std.os.Fd,
     move plan: DownloadPlan,
@@ -379,7 +380,7 @@ priv fn stream_download(
     stop: StopSignal,
 ) needs { std.sys.Net, std.sys.Fs } {
     let DownloadPlan { file_name, mime_type, size, source, log_message } = plan
-    match source {
+    match move source {
         .FileNear { path } => stream_file(conn, path, mime_type, size, file_name, log_message, activity, stop),
         .BytesNear { bytes } => {
             log_activity(activity, log_message)
@@ -387,7 +388,52 @@ priv fn stream_download(
                 let _sent = resp_send_bytes(conn, bytes.view_of())
             }
         },
-        .FolderNear => {},
+        .FolderNear { entries, modified_at } => stream_folder(conn, move entries, modified_at, mime_type, size, file_name, log_message, activity, stop),
+    }
+}
+
+priv fn stream_folder(
+    conn: std.os.Fd,
+    move entries: Vec<TarEntry>,
+    modified_at: i64,
+    mime_type: str,
+    size: u64,
+    file_name: str,
+    log_message: str,
+    activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    stop: StopSignal,
+) needs { std.sys.Net, std.sys.Fs } {
+    let streamer = try { tar_stream_new(move entries, modified_at)? } catch {
+        tar.Error.Truncated { .. } => return,
+        tar.Error.Checksum { .. } => return,
+        tar.Error.BadNumber { .. } => return,
+        tar.Error.NumberOverflow { .. } => return,
+        tar.Error.BadMagic { .. } => return,
+        tar.Error.UnsupportedType { .. } => return,
+        tar.Error.EntryOverrun { .. } => return,
+        tar.Error.EntryUnderrun { .. } => return,
+        tar.Error.TooLarge { .. } => return,
+        tar.Error.PaxMalformed { .. } => return,
+        tar.Error.PathRejected { .. } => return,
+        tar.Error.LinkRejected { .. } => return,
+        tar.Error.WrongState { .. } => return
+    }
+    log_activity(activity, log_message)
+    if resp_send_text(conn, download_head(file_name, mime_type, size)) {
+        loop {
+            if stop_is_set(stop) {
+                break
+            }
+            let batch: Option<Vec<u8>> = try { streamer.next_batch()? } catch { std.sys.IoError { .. } => .None }
+            match batch {
+                .Some(bytes) => {
+                    if !resp_send_bytes(conn, bytes.view_of()) {
+                        break
+                    }
+                },
+                .None => break,
+            }
+        }
     }
 }
 

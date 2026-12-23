@@ -1,24 +1,32 @@
 namespace drop
 
-/// Loads one shared file the way the TS FileLoader's file half does: the
-/// name, MIME type and size come from the path alone, without reading the
-/// contents. Each download opens the file again (see `DownloadSource`).
-/// Directories fail with `IsDir` until tar streaming lands (#30).
-/// A symlink resolves to its target's size, as TS `stat` follows it; the
-/// path is never opened just to measure it, so a FIFO cannot block here.
-pub fn load_file(path: str) -> DropContent needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Loads one shared path the way the TS FileLoader does: a file by its
+/// name, MIME type and size from the path alone, a directory as a tar
+/// whose exact size is computed now. Contents are never read here; each
+/// download opens the files again (see `DownloadSource`). A symlink
+/// resolves to its target, as TS `stat` follows it; the path is never
+/// opened just to measure it, so a FIFO cannot block here.
+pub fn load_file(path: str) -> DropContent needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, tar.Error } {
     let st = std.sys.Fs.stat(path)?
     if st.kind == .Dir {
-        fail std.sys.io(.IsDir, path)
-    }
-    if st.kind == .Other {
+        load_directory(path)?
+    } else if st.kind == .File {
+        file_content(path, st.len)
+    } else if st.kind == .Symlink {
+        let (kind, len) = resolved_kind_size(path)?
+        if kind == .Dir {
+            load_directory(path)?
+        } else if kind == .File {
+            file_content(path, len)
+        } else {
+            fail std.sys.io(.Invalid, path)
+        }
+    } else {
         fail std.sys.io(.Invalid, path)
     }
-    let size: u64 = if st.kind == .Symlink {
-        resolved_file_size(path)?
-    } else {
-        st.len
-    }
+}
+
+priv fn file_content(path: str, size: u64) -> DropContent {
     DropContent {
         file_name: base_name(path),
         mime_type: mime_type_for(path),
@@ -27,22 +35,68 @@ pub fn load_file(path: str) -> DropContent needs { std.sys.Fs } fails { std.sys.
     }
 }
 
-priv fn resolved_file_size(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn resolved_kind_size(path: str) -> (std.sys.FileKind, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
     let st = try { std.sys.Fs.stat_fd(fd)? } catch { e => {
         std.sys.Fs.close_quiet(move fd)
         fail e
     } }
-    if st.kind == .Dir {
-        std.sys.Fs.close_quiet(move fd)
-        fail std.sys.io(.IsDir, path)
-    }
-    if st.kind != .File {
-        std.sys.Fs.close_quiet(move fd)
-        fail std.sys.io(.Invalid, path)
-    }
+    let kind = st.kind
+    let len: u64 = st.len
     std.sys.Fs.close_quiet(move fd)
-    st.len
+    (kind, len)
+}
+
+/// Lists a directory as the TS FileLoader's directory half does: every
+/// regular file recursively, symbolic links skipped (never followed,
+/// never descended into), other kinds skipped.
+pub fn load_directory(directory_path: str) -> DropContent needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, tar.Error } {
+    let files = list_archive_files(directory_path)?
+    let entries: Vec<TarEntry> = []
+    for i in 0..files.len() {
+        let rel: str = files.get_cloned(i) ?? ""
+        let full: str = std.path.join(directory_path, rel)
+        let st = std.sys.Fs.stat(full)?
+        if st.kind == .File {
+            entries.push(TarEntry.disk(rel, full, st.len))
+        } else if st.kind != .Symlink {
+            fail std.sys.io(.Invalid, full)
+        }
+    }
+    build_tar_content(move entries, base_name(directory_path))?
+}
+
+priv fn list_archive_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<str> = []
+    let pending: Vec<str> = [""]
+    let cursor: u64 = 0
+    while cursor < pending.len() {
+        let rel_dir: str = pending.get_cloned(cursor) ?? ""
+        cursor += 1
+        let children = if rel_dir.is_empty() {
+            std.sys.Fs.list(root)?
+        } else {
+            std.sys.Fs.list(std.path.join(root, rel_dir))?
+        }
+        for i in 0..children.len() {
+            let child = children.get_cloned(i) ?? std.sys.DirEntry { name: "", kind: .Other }
+            if child.kind == .Dir || child.kind == .File {
+                let rel_buf = std.bytes.Bytes.new()
+                if !rel_dir.is_empty() {
+                    rel_buf.push_str(rel_dir)
+                    rel_buf.push_byte(47u8)
+                }
+                rel_buf.push_str(child.name)
+                let rel: str = try { rel_buf.to_str()? } catch { e => fail std.sys.io(.Invalid, root) }
+                if child.kind == .Dir {
+                    pending.push(rel)
+                } else {
+                    files.push(rel)
+                }
+            }
+        }
+    }
+    files
 }
 
 /// The last path segment, ignoring trailing slashes.

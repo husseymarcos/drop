@@ -22,13 +22,36 @@ pub fn DropAddress.path(a: DropAddress) -> str {
     }
 }
 
+/// Where one tar entry's bytes come from: a file on disk opened fresh
+/// for every download, or bytes already in memory (receive mode uploads).
+pub enum TarEntrySource {
+    DiskNear { path: str },
+    MemoryNear { bytes: Vec<u8> },
+}
+
+/// One file inside a folder download: its path in the archive, the size
+/// announced for it, and where its bytes come from.
+pub struct TarEntry {
+    pub path: str,
+    pub size: u64,
+    pub source: TarEntrySource,
+}
+
+pub fn TarEntry.disk(archive_path: str, disk_path: str, size: u64) -> TarEntry {
+    TarEntry { path: archive_path.clone(), size: size, source: .DiskNear { path: disk_path.clone() } }
+}
+
+pub fn TarEntry.memory(archive_path: str, move bytes: Vec<u8>) -> TarEntry {
+    TarEntry { path: archive_path.clone(), size: bytes.len(), source: .MemoryNear { bytes: bytes } }
+}
+
 /// Where a download's bytes come from: a file on disk opened fresh for
-/// every download, bytes already in memory (uploads), or a folder whose
-/// tar stream lands with #30.
+/// every download, bytes already in memory (uploads), or a folder streamed
+/// as a tar whose exact size was computed at load time.
 pub enum DownloadSource {
     FileNear { path: str },
     BytesNear { bytes: Vec<u8> },
-    FolderNear,
+    FolderNear { entries: Vec<TarEntry>, modified_at: i64 },
 }
 
 /// What a drop serves: file name, MIME type, size, and where its bytes

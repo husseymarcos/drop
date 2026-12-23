@@ -195,6 +195,7 @@ priv enum SrvScenario {
     Oversize,
     Download { page_path: str, file_target: str },
     FolderDownload { page_path: str, file_target: str },
+    MissingFolderFile { target: str, expect_length: u64 },
     FileDownload { target: str, expect_mime: str, expect_name: str, expect_body: str },
     FilePair { target: str, body_len: u64 },
     MissingFile { target: str, expect_name: str },
@@ -210,7 +211,8 @@ priv fn srv_run_scenario(port: u16, scenario: SrvScenario, activity: std.sync.Sh
         .Stalled => srv_body_stalled(port)?,
         .Oversize => srv_body_oversize(port)?,
         .Download { page_path, file_target } => srv_body_download(port, page_path, file_target, activity)?,
-        .FolderDownload { page_path, file_target } => srv_body_folder(port, page_path, file_target)?,
+        .FolderDownload { page_path, file_target } => srv_body_folder(port, page_path, file_target, activity)?,
+        .MissingFolderFile { target, expect_length } => srv_body_missing_folder(port, target, expect_length)?,
         .FileDownload { target, expect_mime, expect_name, expect_body } => srv_body_file(port, target, expect_mime, expect_name, expect_body, activity)?,
         .FilePair { target, body_len } => srv_body_pair(port, target, body_len, activity)?,
         .MissingFile { target, expect_name } => srv_body_missing_file(port, target, expect_name, activity)?,
@@ -345,10 +347,51 @@ priv fn srv_body_download(port: u16, page_path: str, file_target: str, activity:
         file.ends_with("alpha") && srv_log_has(activity, "Download started: a.txt")
 }
 
-priv fn srv_body_folder(port: u16, page_path: str, file_target: str) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.Malformed } {
+priv fn srv_body_folder(port: u16, page_path: str, file_target: str, activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.Malformed } {
     let page = srv_request(port, "GET", page_path)?
-    let file = srv_request(port, "GET", file_target)?
-    page.starts_with("HTTP/1.1 200") && page.contains("folder.tar") && file.starts_with("HTTP/1.1 501")
+    let resp = srv_request(port, "GET", file_target)?
+    let head_end = try { resp.find("\r\n\r\n")? } catch { NotFound { .. } => return false }
+    let start = head_end + 4
+    let body_len: u64 = resp.len() - start
+    let head_ok = page.starts_with("HTTP/1.1 200") && page.contains("drop29-drop30srv.tar") &&
+        resp.starts_with("HTTP/1.1 200 OK\r\nContent-Type: application/x-tar\r\n") &&
+        resp.contains("Content-Disposition: attachment; filename=\"drop29-drop30srv.tar\"; filename*=UTF-8''drop29-drop30srv.tar\r\n") &&
+        resp.contains("Content-Length: $body_len\r\n") &&
+        resp.contains("Cache-Control: no-store\r\n") &&
+        srv_log_has(activity, "Download started: drop29-drop30srv.tar")
+    if !head_ok {
+        return false
+    }
+    let whole: Vec<u8> = std.bytes.of_str(resp)
+    let body_buf = std.bytes.Bytes.new()
+    body_buf.push_bytes(whole.view_of()[start..resp.len()])
+    let body: Vec<u8> = std.bytes.Bytes.into_vec(move body_buf)
+    let parsed = try { parse_tar(body)? } catch {
+        tar.Error.Truncated { .. } => return false,
+        tar.Error.Checksum { .. } => return false,
+        tar.Error.BadNumber { .. } => return false,
+        tar.Error.NumberOverflow { .. } => return false,
+        tar.Error.BadMagic { .. } => return false,
+        tar.Error.UnsupportedType { .. } => return false,
+        tar.Error.EntryOverrun { .. } => return false,
+        tar.Error.EntryUnderrun { .. } => return false,
+        tar.Error.TooLarge { .. } => return false,
+        tar.Error.PaxMalformed { .. } => return false,
+        tar.Error.PathRejected { .. } => return false,
+        tar.Error.LinkRejected { .. } => return false,
+        tar.Error.WrongState { .. } => return false
+    }
+    parsed.len() == 2 &&
+        parsed_text(parsed, "root.txt")? == "root file" &&
+        parsed_text(parsed, "nested/nested.txt")? == "nested file"
+}
+
+priv fn srv_body_missing_folder(port: u16, target: str, expect_length: u64) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.Malformed } {
+    let resp = srv_request(port, "GET", target)?
+    let head_end = try { resp.find("\r\n\r\n")? } catch { NotFound { .. } => return false }
+    let body_len: u64 = resp.len() - (head_end + 4)
+    resp.starts_with("HTTP/1.1 200 OK\r\nContent-Type: application/x-tar\r\n") &&
+        resp.contains("Content-Length: $expect_length\r\n") && body_len < expect_length
 }
 
 priv fn srv_body_file(port: u16, target: str, expect_mime: str, expect_name: str, expect_body: str, activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.Malformed } {
@@ -538,15 +581,14 @@ test "a live download streams bytes over the wire" {
     }
 }
 
-test "a folder download answers 501 over the wire until tar lands" {
+test "a folder download streams a tar over the wire" {
     provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = tmp_dir("drop30srv")?
+        std.sys.Fs.make_dir_all(std.path.join(root, "nested"))?
+        std.sys.Fs.write(std.path.join(root, "root.txt"), std.bytes.of_str("root file"))?
+        std.sys.Fs.write(std.path.join(root, "nested/nested.txt"), std.bytes.of_str("nested file"))?
+        let content = load_file(root)?
         let ledger = DropLedger.new()?
-        let content = DropContent {
-            file_name: "folder.tar",
-            mime_type: "application/x-tar",
-            size: 5120,
-            source: .FolderNear,
-        }
         let drop = ledger.create(content, std.time.millis(60000), .None)?
         let addr: DropAddress = drop.address.clone()
         let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
@@ -555,8 +597,31 @@ test "a folder download answers 501 over the wire until tar lands" {
         let page_path: str = addr.path()
         let file_target: str = "${addr.path()}?download=1"
         let ok: bool = srv_with_server(move bound, shared, srv_config(false, 5000), .FolderDownload { page_path: page_path.clone(), file_target: file_target.clone() })?
-        assert ok
         std.sync.Shared.release_mutex(move shared)
+        let _removed = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+        assert ok
+    }
+}
+
+test "a folder file that disappears ends the download short" {
+    provide { std.sys.Clock.Test, drop.MovingRandom, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = tmp_dir("drop30gone")?
+        let file_path: str = std.path.join(root, "gone.txt")
+        std.sys.Fs.write(file_path, std.bytes.of_str("root file"))?
+        let content = load_file(root)?
+        let announced: u64 = content.size
+        let ledger = DropLedger.new()?
+        let drop = ledger.create(content, std.time.millis(60000), .None)?
+        let addr: DropAddress = drop.address.clone()
+        let target: str = "${addr.path()}?download=1"
+        std.sys.Fs.remove(file_path)?
+        let shared = std.sync.Shared.new_mutex<DropLedger>(ledger)
+        errdefer { std.sync.Shared.release_mutex(move shared) }
+        let bound = bind_server(0u16)?
+        let ok: bool = srv_with_server(move bound, shared, srv_config(false, 5000), .MissingFolderFile { target: target.clone(), expect_length: announced })?
+        std.sync.Shared.release_mutex(move shared)
+        let _removed = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+        assert ok
     }
 }
 
