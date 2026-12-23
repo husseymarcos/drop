@@ -289,8 +289,13 @@ jobs:
             exit 1
           fi
           lookup_err=$(mktemp)
-          if existing=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha 2>"$lookup_err"); then
-            :
+          if ref_json=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" 2>"$lookup_err"); then
+            ref_info=$(printf '%s' "$ref_json" | python3 -c 'import json,sys; o=json.load(sys.stdin)["object"]; print(o["type"], o["sha"])')
+            ref_type=${ref_info%% *}
+            existing=${ref_info#* }
+            if [ "$ref_type" = "tag" ]; then
+              existing=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$existing" --jq .object.sha)
+            fi
           elif grep -q "HTTP 404" "$lookup_err"; then
             existing=""
           else
