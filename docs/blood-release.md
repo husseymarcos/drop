@@ -169,7 +169,14 @@ After cutover (workflow file on the default branch), a no-publish dry run
 is also available:
 
 ```sh
+prev=$(gh run list --workflow blood-release.yml --json databaseId --jq '.[0].databaseId')
 gh workflow run blood-release.yml --ref main -f publish=false
-run_id=$(gh run list --workflow blood-release.yml --json databaseId --jq '.[0].databaseId')
+run_id=""
+for i in $(seq 1 12); do
+  latest=$(gh run list --workflow blood-release.yml --json databaseId --jq '.[0].databaseId')
+  if [ -n "$latest" ] && [ "$latest" != "$prev" ]; then run_id="$latest"; break; fi
+  sleep 5
+done
+test -n "$run_id"
 gh run watch "$run_id" --exit-status   # then check the uploaded blood-release-assets artifact
 ```
