@@ -1,0 +1,181 @@
+// SPIKE (#20 prototype, not the production server): pure response-head builders
+// for the raw-socket download path. The server and download issues (#28-#30)
+// own the real views, MIME mapping and keep-alive policy.
+namespace spike20.download
+
+pub const SPIKE_PAGE: str = "<!doctype html><title>spike20</title><p>spike20 placeholder page</p><p><a href=\"/file?download=1\">download</a></p>\n"
+
+pub fn content_disposition(file_name: str) -> str {
+    let fallback = std.bytes.Bytes.new()
+    let encoded = std.bytes.Bytes.new()
+    for c in file_name.chars() {
+        if c >= 32 && c < 127 && c != 34 && c != 92 {
+            fallback.push_byte(c.to_u8())
+        } else {
+            fallback.push_byte(95)
+        }
+        push_percent_encoded(mut encoded, c)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("attachment; filename=\"")
+    out.push_bytes(fallback.view_of())
+    out.push_str("\"; filename*=UTF-8''")
+    out.push_bytes(encoded.view_of())
+    try { out.to_str()? } catch { std.Malformed { .. } => file_name.clone() }
+}
+
+priv fn push_percent_encoded(mut out: std.bytes.Bytes, c: u32) {
+    let buf = std.bytes.Bytes.new()
+    push_utf8(mut buf, c)
+    for i in 0..buf.len() {
+        let b = byte_at(buf.view_of(), i)
+        if is_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37)
+            push_hex(mut out, b / 16)
+            push_hex(mut out, b % 16)
+        }
+    }
+}
+
+priv fn byte_at(bytes: [u8], i: u64) -> u8 {
+    bytes[i]
+}
+
+priv fn is_unreserved(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) ||
+        b == 45 || b == 95 || b == 46 || b == 33 || b == 126 || b == 42 || b == 39 || b == 40 || b == 41
+}
+
+priv fn push_hex(mut out: std.bytes.Bytes, nibble: u8) {
+    if nibble < 10 {
+        out.push_byte(48 + nibble)
+    } else {
+        out.push_byte(65 + nibble - 10)
+    }
+}
+
+priv fn push_utf8(mut out: std.bytes.Bytes, c: u32) {
+    if c < 128 {
+        out.push_byte(c.to_u8())
+    } else if c < 2048 {
+        out.push_byte((192 + c / 64).to_u8())
+        out.push_byte((128 + c % 64).to_u8())
+    } else if c < 65536 {
+        out.push_byte((224 + c / 4096).to_u8())
+        out.push_byte((128 + (c / 64) % 64).to_u8())
+        out.push_byte((128 + c % 64).to_u8())
+    } else {
+        out.push_byte((240 + c / 262144).to_u8())
+        out.push_byte((128 + (c / 4096) % 64).to_u8())
+        out.push_byte((128 + (c / 64) % 64).to_u8())
+        out.push_byte((128 + c % 64).to_u8())
+    }
+}
+
+pub fn download_head(file_name: str, mime_type: str, size: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 200 OK\r\nContent-Type: ")
+    out.push_str(mime_type)
+    out.push_str("\r\nContent-Disposition: ")
+    out.push_str(content_disposition(file_name))
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(size)
+    out.push_str("\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
+    try { out.to_str()? } catch { std.Malformed { .. } => "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" }
+}
+
+pub fn small_page_head(body_len: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ")
+    out.push_u64(body_len)
+    out.push_str("\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
+    try { out.to_str()? } catch { std.Malformed { .. } => "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" }
+}
+
+pub fn not_found_head(body_len: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ")
+    out.push_u64(body_len)
+    out.push_str("\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
+    try { out.to_str()? } catch { std.Malformed { .. } => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" }
+}
+
+pub fn split_target(target: str) -> (str, bool) {
+    let q = try { target.find("?")? } catch { NotFound { .. } => target.len() }
+    let path = target[0..q].clone()
+    let wants_download = false
+    if q < target.len() {
+        let query = target[q + 1..target.len()].clone()
+        for part in query.split("&") {
+            if part == "download=1" {
+                wants_download = true
+            }
+        }
+    }
+    (path, wants_download)
+}
+
+test "content disposition ascii" {
+    assert content_disposition("hello.txt") == "attachment; filename=\"hello.txt\"; filename*=UTF-8''hello.txt"
+    assert content_disposition("a \"b\".txt") == "attachment; filename=\"a _b_.txt\"; filename*=UTF-8''a%20%22b%22.txt"
+}
+
+test "content disposition utf8" {
+    assert content_disposition("café.txt") == "attachment; filename=\"caf_.txt\"; filename*=UTF-8''caf%C3%A9.txt"
+    assert content_disposition("naïve file (1).bin") == "attachment; filename=\"na_ve file (1).bin\"; filename*=UTF-8''na%C3%AFve%20file%20(1).bin"
+}
+
+test "download head exact" {
+    assert download_head("hello.txt", "text/plain", 5) ==
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=\"hello.txt\"; filename*=UTF-8''hello.txt\r\nContent-Length: 5\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+}
+
+test "split target" {
+    let (p1, d1) = split_target("/file?download=1")
+    assert p1 == "/file"
+    assert d1
+    let (p2, d2) = split_target("/file")
+    assert p2 == "/file"
+    assert !d2
+    let (p3, d3) = split_target("/file?x=download=1&download=0")
+    assert p3 == "/file"
+    assert !d3
+    let (p4, d4) = split_target("/?download=1")
+    assert p4 == "/"
+    assert d4
+}
+
+pub fn base_name(path: str) -> str {
+    let last: u64 = 0
+    let seen = false
+    for i in 0..path.len() {
+        if path.byte(i) == 47 {
+            last = i + 1
+            seen = true
+        }
+    }
+    if seen {
+        path[last..path.len()].clone()
+    } else {
+        path.clone()
+    }
+}
+
+pub fn parse_port(text: str) -> u64 {
+    parse_u64_or(text, 65536)
+}
+
+pub fn parse_u64_or(text: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(text)? } catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback }
+}
+
+test "base name and port parse" {
+    assert base_name("/tmp/a/hello.txt") == "hello.txt"
+    assert base_name("hello.txt") == "hello.txt"
+    assert base_name("/hello.txt") == "hello.txt"
+    assert parse_port("8080") == 8080
+    assert parse_port("0") == 0
+    assert parse_port("nope") == 65536
+}
