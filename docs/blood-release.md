@@ -108,6 +108,13 @@ both workflows and `blood/AGENTS.md` together.
   artifact. Revisit if a future runner/qemu/glibc combination makes the
   check meaningful again; until then, verify a generic candidate
   locally with an extracted qemu-user as #34 did.
+- **Linux arm64 needs Armv8.2-A with dot-product.** The published
+  `drop-linux-arm64` is built with Blood's default arm64 target: its
+  instructions include dot-product (`udot`) and LSE atomics (`cas`,
+  `ldadd`, `swp`), so older Armv8.0/8.1 cores without dot-product
+  support will not run it. (`BLOOD_CPU=generic` would drop the
+  dot-product requirement; the published asset does not set it.) Like
+  Linux x64 it needs glibc 2.36+ (see above).
 - **Intel Macs are unsupported.** Blood v0.0.19 has no `macos-x86_64`
   compiler archive, and no Intel build is produced or hardware-tested.
   The Bun workflow's `drop-darwin-x64` asset has no Blood equivalent.
@@ -131,14 +138,20 @@ not retire the Bun release path. The maintainer cutover is:
    both workflows trigger on `v*` tag pushes, so until the Bun workflow
    is removed, one tag would publish two different binaries under the
    same asset names. Retarget `blood.yml` to `main` in the same change.
-3. Bump the version in `package.json`, `blood/main.blood`, and
+3. Land the `install.sh` update (#54) — or explicitly accept the
+   failure window below — *before* the first stable Blood tag. The
+   moment a Blood release becomes GitHub's Latest stable release, the
+   existing `install.sh` on `main` switches every new install to the
+   Blood assets: on macOS arm64 and Linux that works by asset name, but
+   on Intel Macs it requests `drop-darwin-x64`, which a Blood release
+   does not contain, so `install.sh` fails there until #54 lands (and
+   Intel stays unsupported afterwards). Prereleases do not affect
+   `install.sh`; only the stable/latest switch does.
+4. Bump the version in `package.json`, `blood/main.blood`, and
    `blood/package.blood`, and push the first post-cutover `v<version>`
    tag (the second trigger above). Verify the GitHub Release assets are
    Blood-built (small native binaries, `checksums.txt` matches).
-4. Follow-ups already filed: `install.sh` (#54) and npm (#55) move to
-   the Blood assets after cutover. Until then `install.sh` keeps
-   fetching the Bun assets from the latest stable release; prereleases
-   do not affect it.
+5. npm follow-up (#55) moves the npm package to the Blood binary.
 
 ## Dry run
 
@@ -147,7 +160,8 @@ Before cutover, prove a release candidate with a suffixed prerelease tag
 
 ```sh
 git push origin v1.1.0-blood.1   # adjust the suffix; never push an exact v<version> tag pre-cutover
-gh run watch --workflow=blood-release.yml
+run_id=$(gh run list --workflow blood-release.yml --branch v1.1.0-blood.1 --json databaseId --jq '.[0].databaseId')
+gh run watch "$run_id" --exit-status
 gh release view v1.1.0-blood.1   # assets + checksums.txt
 ```
 
@@ -156,5 +170,6 @@ is also available:
 
 ```sh
 gh workflow run blood-release.yml --ref main -f publish=false
-gh run watch   # then check the uploaded blood-release-assets artifact
+run_id=$(gh run list --workflow blood-release.yml --json databaseId --jq '.[0].databaseId')
+gh run watch "$run_id" --exit-status   # then check the uploaded blood-release-assets artifact
 ```
