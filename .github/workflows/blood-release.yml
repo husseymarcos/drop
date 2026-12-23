@@ -215,6 +215,8 @@ jobs:
           ASSET: ${{ matrix.asset }}
         run: |
           set -eu
+          ls -l "dist/$ASSET"
+          sha256sum "dist/$ASSET"
           sudo apt-get update
           sudo apt-get install -y qemu-user
           actual=$(qemu-x86_64 -cpu qemu64 "./dist/$ASSET" --version)
@@ -223,6 +225,16 @@ jobs:
             exit 1
           fi
           echo "qemu64 (no AVX2) smoke ok: $actual"
+
+      # Temporary diagnostic (issue #53): capture the exact binary the qemu step ran.
+      # Remove once the qemu smoke passes in CI.
+      - name: Upload binary for qemu diagnosis
+        if: matrix.qemu && always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: drop-linux-x64-diagnosis
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: ignore
 
       - name: Setup Bun for contract tests (generic build)
         if: matrix.contract
