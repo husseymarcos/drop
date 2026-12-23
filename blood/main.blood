@@ -38,39 +38,64 @@ priv fn run_drop(config: drop.args_parser.Config) -> u8 needs { std.sys.Host, st
     let content: Option<DropContent> = if receiving { .None } else { .Some(load_content(config.file_path.clone() ?? "")?) }
     let host: str = pick_advertised(list_interfaces()?, config.host)?
     let ledger_plain = new_ledger()?
-    let server = bind_for(config.port)?
-    defer server.close()
-    let port: u16 = server.port
-    let publisher = publish_for(config.alias, host, port)
-    defer close_maybe_publisher(move publisher)
     let span_ns: u64 = duration_ns(config.duration_ms)
     let duration: std.time.Duration = std.time.nanos(span_ns)
-    let root_expires_at: std.time.Timestamp = wall_expiry(span_ns)
+    let server = bind_for(config.port)?
+    let port: u16 = server.port
+    let publisher = publish_for(config.alias, host, port)
+    let published_alias: Option<str> = if publisher is .Some(_) { config.alias.clone() } else { .None }
+    let watcher = try { announce(config, mut ledger_plain, move content, duration, host, port, published_alias)? } catch {
+        RunError { message } => {
+            server.close()
+            close_maybe_publisher(move publisher)
+            fail RunError { message }
+        },
+    }
+    defer close_watcher_quiet(move watcher)
+    let server_cfg: DropServerConfig = server_config(receiving, wall_expiry(span_ns), config.max_upload_bytes, span_ns, drop.cli.link_url(host, port, ""))
+    let reason: drop.cli.StopReason = serve_until_stopped(move server, move publisher, watcher, move ledger_plain, server_cfg, duration, monotonic_deadline(span_ns))?
+    if write_stdout("  ${goodbye_for(reason)}\n") { 0 } else { 1 }
+}
+
+/// Creates the shared drop, if there is one, and prints its card. Returns
+/// the stop watcher, open before the card so no Ctrl-C is missed.
+priv fn announce(
+    config: drop.args_parser.Config,
+    mut ledger: DropLedger,
+    move content: Option<DropContent>,
+    duration: std.time.Duration,
+    host: str,
+    port: u16,
+    published_alias: Option<str>,
+) -> std.sys.SignalWatcher needs { std.sys.Host } fails { RunError } {
     let (path, title): (str, str) = match content {
         .Some(c) => {
-            let shared: Drop = create_drop(mut ledger_plain, c, duration, drop_address_for(config.alias))?
+            let shared: Drop = create_drop(mut ledger, c, duration, drop_address_for(config.alias))?
             (shared.address.path(), "${shared.file_name} · ${shared.size_label()}")
         },
         .None => ("/", "Receiving files (up to ${format_bytes(config.max_upload_bytes)} per upload)"),
     }
-    let published_alias: Option<str> = if publisher is .Some(_) { config.alias.clone() } else { .None }
     let urls: drop.cli.ShareUrls = drop.cli.build_share_urls(host, port, path, published_alias)
+    let qr: str = qr_for(urls.lan_url)?
     let watcher = open_stop_watcher()?
-    defer close_watcher_quiet(move watcher)
-    let card: str = drop.cli.render_share_card(title, urls, qr_for(urls.lan_url)?)
-    if !write_stdout("$card\n") {
+    if !write_stdout("${drop.cli.render_share_card(title, urls, qr)}\n") {
+        close_watcher_quiet(move watcher)
         fail RunError { message: "Failed to write the share link" }
     }
-    let server_cfg: DropServerConfig = server_config(receiving, root_expires_at, config.max_upload_bytes, span_ns, drop.cli.link_url(host, port, ""))
-    let reason: drop.cli.StopReason = serve_until_stopped(server, publisher, watcher, move ledger_plain, server_cfg, duration, monotonic_deadline(span_ns))?
-    if write_stdout("  ${goodbye_for(reason)}\n") { 0 } else { 1 }
+    watcher
 }
 
-/// Serves until the drop expires or the user stops it. The server stops
-/// first, so its last messages still reach the live status.
+/// How serving ended: why it stopped, and what broke, if anything did.
+priv struct ServeEnd {
+    stopped: Result<drop.cli.StopReason, str>,
+    serve_error: Option<std.sys.IoError>,
+}
+
+/// Serves until the drop expires or the user stops it. The link is dead
+/// before the live status ends, so a slow terminal never keeps it open.
 priv fn serve_until_stopped(
-    server: DropServer,
-    publisher: Option<drop.mdns.Publisher>,
+    move server: DropServer,
+    move publisher: Option<drop.mdns.Publisher>,
     watcher: std.sys.SignalWatcher,
     move ledger_plain: DropLedger,
     server_cfg: DropServerConfig,
@@ -81,20 +106,14 @@ priv fn serve_until_stopped(
     defer std.sync.Shared.release_mutex(move ledger)
     let activity: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
     defer std.sync.Shared.release_mutex(move activity)
-    let helpers = std.tasks.CancelSource.new()
-    defer std.tasks.CancelSource.close(move helpers)
-    let (stopped, serve_error): (Result<drop.cli.StopReason, str>, Option<std.sys.IoError>) = scope {
-        let serving = fork { server.serve(ledger, activity, server_cfg) }
-        let status = fork { drop.cli.run_live_status(activity, expires_mono, helpers.token()) }
-        let answering = fork { answer_alias_queries(publisher, helpers.token()) }
-        let stopped: Result<drop.cli.StopReason, str> =
-            try { .Ok(drop.cli.wait_for_stop_watching(watcher, duration)?) } catch { e => .Err(io_message(e)) }
-        server.stop()
-        let serve_error: Option<std.sys.IoError> = std.tasks.Task.join_ok(move serving)
-        helpers.cancel()
+    let display = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move display)
+    let ServeEnd { stopped, serve_error } = scope {
+        let status = fork { drop.cli.run_live_status(activity, expires_mono, display.token()) }
+        let end: ServeEnd = serve_link(move server, move publisher, watcher, ledger, activity, server_cfg, duration)
+        display.cancel()
         std.tasks.Task.join_ok(move status)
-        std.tasks.Task.join_ok(move answering)
-        (stopped, serve_error)
+        end
     }
     let reason: drop.cli.StopReason = match stopped {
         .Ok(r) => r,
@@ -104,6 +123,34 @@ priv fn serve_until_stopped(
         fail RunError { message: io_message(e) }
     }
     reason
+}
+
+/// Keeps the link reachable until a stop, then closes the port and takes
+/// the alias back before it returns.
+priv fn serve_link(
+    move server: DropServer,
+    move publisher: Option<drop.mdns.Publisher>,
+    watcher: std.sys.SignalWatcher,
+    ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
+    activity: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    server_cfg: DropServerConfig,
+    duration: std.time.Duration,
+) -> ServeEnd needs { std.sys.Host, std.tasks.Tasks, drop.cli.Keyboard } {
+    defer close_maybe_publisher(move publisher)
+    defer server.close()
+    let alias = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move alias)
+    scope {
+        let serving = fork { server.serve(ledger, activity, server_cfg) }
+        let answering = fork { answer_alias_queries(publisher, alias.token()) }
+        let stopped: Result<drop.cli.StopReason, str> =
+            try { .Ok(drop.cli.wait_for_stop_watching(watcher, duration)?) } catch { e => .Err(io_message(e)) }
+        server.stop()
+        let serve_error: Option<std.sys.IoError> = std.tasks.Task.join_ok(move serving)
+        alias.cancel()
+        std.tasks.Task.join_ok(move answering)
+        ServeEnd { stopped, serve_error }
+    }
 }
 
 priv fn answer_alias_queries(publisher: Option<drop.mdns.Publisher>, token: std.tasks.CancelToken) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {

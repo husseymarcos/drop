@@ -124,22 +124,6 @@ test "returns undefined for non-existent sessions" {
     }
 }
 
-test "removes all drops on clear" {
-    provide { std.sys.Clock.Test, drop.MovingRandom } {
-        let ledger = DropLedger.new()?
-        let a = ledger.create(text_content("f.txt", 97u8), std.time.millis(300000), .None)?
-        let b = ledger.create(text_content("f.txt", 97u8), std.time.millis(300000), .None)?
-        let c = ledger.create(text_content("f.txt", 97u8), std.time.millis(300000), .None)?
-        assert state_of(ledger, a.address) == "live"
-        assert state_of(ledger, b.address) == "live"
-        assert state_of(ledger, c.address) == "live"
-        ledger.clear()
-        assert state_of(ledger, a.address) == "unknown"
-        assert state_of(ledger, b.address) == "unknown"
-        assert state_of(ledger, c.address) == "unknown"
-    }
-}
-
 test "assigns a unique slug to every created drop" {
     provide { std.sys.Clock.Test, drop.MovingRandom } {
         let ledger = DropLedger.new()?
@@ -212,7 +196,7 @@ test "succeeds when the hundredth slug candidate is free" {
     }
 }
 
-test "reads a stored file in pieces until the ledger is cleared" {
+test "reads a stored file in pieces, even after expiry" {
     provide { std.sys.Clock.Test, drop.MovingRandom } {
         let ledger = DropLedger.new()?
         let content = DropContent.uploaded("f.txt", "text/plain", std.bytes.of_str("abcde"))
@@ -223,7 +207,5 @@ test "reads a stored file in pieces until the ledger is cleared" {
         assert ledger.read_stored(drop.address, 1, 0, 3).is_empty()
         std.sys.Clock.Test.advance(std.time.millis(1001))
         assert ledger.read_stored(drop.address, 0, 3, 3) == std.bytes.of_str("de")
-        ledger.clear()
-        assert ledger.read_stored(drop.address, 0, 0, 3).is_empty()
     }
 }

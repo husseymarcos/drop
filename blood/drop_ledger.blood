@@ -14,7 +14,7 @@ pub enum CreateError {
 /// `std.SecureMap`, never the unseeded `std.Map` (hash-flooding).
 ///
 /// Sharing: a ledger is plain borrowed state and is not thread-safe by
-/// itself. `create`/`clear` take it mutably; `look_up`/`read_stored`
+/// itself. `create` takes it mutably; `look_up`/`read_stored`
 /// borrow it. Serve concurrent requests through one
 /// `std.sync.Shared<std.sync.Mutex<DropLedger>>` and hold the lock only
 /// for the lookup or insert, never across network I/O.
@@ -108,10 +108,6 @@ pub fn DropLedger.read_stored(
         }
     }
     out
-}
-
-pub fn DropLedger.clear(mut l: DropLedger) {
-    std.SecureMap.clear(mut l.entries)
 }
 
 priv fn key_for(address: DropAddress) -> str {

@@ -47,7 +47,7 @@ tests/contract/              # behaviour of the binary, run against DROP_BIN
 - **`DropAddress`** — `Root` (alias mode) or `Slug`.
 - **`DropContent`** — what a drop is made from: its metadata, a `DownloadSource`, and `stored`, the bytes of uploaded files.
 - **`DownloadSource`** — where bytes come from: a file on disk, a stored upload, or a folder's entries. Cheap to clone.
-- **`DropLedger`** — `create` assigns identity and expiry. `look_up` answers `Live`, `Expired` (410) or `Unknown` (404), and is the only place expiry is decided. `read_stored` lends uploaded bytes one chunk at a time. `clear` drops everything. See ADR 0001.
+- **`DropLedger`** — `create` assigns identity and expiry. `look_up` answers `Live`, `Expired` (410) or `Unknown` (404), and is the only place expiry is decided. `read_stored` lends uploaded bytes one chunk at a time. Releasing the ledger frees everything. See ADR 0001.
 - **`load_file`** — turns a path into `DropContent` without reading it. See ADR 0002.
 - **`TarStream`** — streams a folder as a tar whose size is known up front.
 - **`pick_lan_address`** — the address in the link: `--host`, otherwise Wi-Fi or Ethernet over VPN, container and link-local adapters.
@@ -65,7 +65,7 @@ The upload page and `POST /_/upload` exist only in receive mode.
 ## Command line
 
 - **`run_drop`** in `main.blood` — one path for sharing and receiving.
-- **`run_live_status`** — the only writer to stdout while drops are live: activity messages and the countdown. `main` stops the server first, so its last messages still print.
+- **`run_live_status`** — the only writer to stdout while drops are live: activity messages and the countdown. `main` closes the port first, so its last messages still print and a slow terminal never keeps the link open.
 - **`wait_for_stop_watching`** — returns why Drop should stop. On Linux the signal watcher must open before any task is forked.
 - **`build_share_urls`** — the LAN link, and the `.local` one when the alias was published.
 - **`mdns.Publisher`** — fork `answer`, then `close` to say goodbye.
