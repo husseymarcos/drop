@@ -64,16 +64,18 @@ While Drop runs, the terminal shows a live countdown. Press `q` or `Ctrl-C` to s
 
 | Method | Command |
 |--------|---------|
-| macOS / Linux (standalone binary, no Bun needed) | `curl -fsSL https://raw.githubusercontent.com/husseymarcos/drop/main/install.sh \| sh` |
-| npm (needs [Bun](https://bun.sh)) | `npm install -g @husseymarcos/drop` |
-| Bun, no install | `bunx @husseymarcos/drop ./report.pdf` |
+| macOS / Linux (standalone binary, no Bun or Node needed) | `curl -fsSL https://raw.githubusercontent.com/husseymarcos/drop/main/install.sh \| sh` |
+| npm (downloads the native Blood binary at install time) | `npm install -g @husseymarcos/drop` |
+| bunx, no install (needs Node for the install step) | `bunx @husseymarcos/drop ./report.pdf` |
 | Manual | Download `drop-<os>-<arch>` from [Releases](https://github.com/husseymarcos/drop/releases) and check it against `checksums.txt`. |
 
 The script installs the native Blood binary to `~/.local/bin` (override with `DROP_INSTALL_DIR`) and pins a version with `DROP_VERSION`, e.g. `DROP_VERSION=v1.1.0-blood.10`. Published binaries: macOS arm64 (Apple silicon; Intel Macs unsupported), Linux x64, and Linux arm64. Windows is not supported. See the platform requirements on the [Releases page](https://github.com/husseymarcos/drop/releases) for glibc and CPU floors.
 
+The npm package installs the same native Blood binary: its postinstall step downloads the matching release asset, verifies it against `checksums.txt`, and places it in the package's `vendor/` directory, where the `drop` command runs it. `DROP_VERSION` pins a release tag and `DROP_DOWNLOAD_BASE` overrides the download base URL, exactly as with `install.sh`; with neither set, the newest published `v<version>` / `v<version>-blood.N` Blood release for the package version is used. On unsupported platforms (Windows, Intel Macs) the npm install fails in postinstall with the reason, before anything is downloaded.
+
 ## How it works
 
-1. Drop starts a small HTTP server ([`Bun.serve`](https://bun.sh/docs/api/http)) on your machine and picks the address other devices can reach.
+1. Drop starts a small HTTP server on your machine and picks the address other devices can reach. (The shipped binary is the native Blood build; in development the same app runs on [`Bun.serve`](https://bun.sh/docs/api/http).)
 2. It prints the link and a QR code that encodes the numeric-IP link.
 3. Downloads stream straight from disk (folders as a tar built on the fly), so a 1 GB file doesn't need 1 GB of memory.
 4. When time is up, Drop stops the server and exits.

@@ -125,6 +125,51 @@ both workflows and `blood/AGENTS.md` together.
   no backward compatibility before 1.0. See "Known risks" in
   `docs/blood-rewrite.md`.
 
+## npm package (#55)
+
+`package.json` publishes `@husseymarcos/drop`. Its `bin` is a small Node
+launcher (`bin/drop.mjs`) that execs the native Blood binary, so
+`npx drop`, `drop receive`, and every flag behave exactly as the binary
+does. The binary is not packed in the tarball (the `package.json`
+`files` list is just `bin/` and `scripts/`):
+`scripts/postinstall.mjs` downloads it at install time into the
+package's `vendor/drop` (gitignored, never committed), verifies its
+SHA-256 against the release's `checksums.txt`, smoke-runs `--version`,
+and only then installs it — the same discipline as `install.sh`.
+Platform mapping and failure wording mirror `install.sh`:
+`drop-darwin-arm64`, `drop-linux-x64`, and `drop-linux-arm64` are
+supported (a Rosetta-translated `darwin-x64` host gets the arm64
+asset); Intel Macs and Windows fail the install with a nonzero exit
+before any download.
+
+Version resolution — how the package version relates to the Blood tag
+it downloads:
+
+- `DROP_DOWNLOAD_BASE` set: used verbatim as the download base
+  (same override as `install.sh`).
+- `DROP_VERSION=<tag>` set (not `latest`): that exact release tag
+  (same override as `install.sh`).
+- Default, and `DROP_VERSION=latest`: the newest published GitHub
+  release whose tag is `v<package.json version>` or
+  `v<package.json version>-blood.<N>`. For package `1.1.0` today that
+  is the prerelease `v1.1.0-blood.10`; after cutover it is the stable
+  `v<version>` Blood release. The postinstall resolves this via the
+  releases API rather than copying `install.sh`'s
+  `releases/latest/download` URL, because GitHub's `latest` is
+  stable-only and still points at the Bun `v1.1.0` build until the
+  first stable Blood release becomes Latest at cutover.
+
+Publishing is a maintainer step, not done by #55: this environment has
+no npm publish credentials, so the package is prepared and proven
+locally (`npm pack` + clean install smoke) but not published. When
+publishing, bump the version in `package.json`, `blood/main.blood`,
+and `blood/package.blood` together first — `1.1.0` is already on the
+npm registry and npm versions are immutable — publish the matching
+Blood tag (`v<version>` stable post-cutover, or a
+`v<version>-blood.N` prerelease before it), then `npm publish`.
+Installers of that published version then resolve the matching Blood
+release by the rule above with no overrides.
+
 ## Cutover (maintainer step — not done by this workflow)
 
 This PR deliberately does not merge `blood-rewrite` into `main` and does
@@ -151,7 +196,10 @@ not retire the Bun release path. The maintainer cutover is:
    `blood/package.blood`, and push the first post-cutover `v<version>`
    tag (the second trigger above). Verify the GitHub Release assets are
    Blood-built (small native binaries, `checksums.txt` matches).
-5. npm follow-up (#55) moves the npm package to the Blood binary.
+5. npm follow-up (#55): the package is prepared (postinstall downloads
+   the Blood binary; see "npm package" above). Publish it after the
+   first stable Blood tag — bump the version first, since `1.1.0` is
+   already on the registry — with configured publish credentials.
 
 ## Dry run
 

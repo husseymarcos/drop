@@ -20,15 +20,14 @@
     "local-network",
     "ephemeral",
     "cli",
-    "bun",
-    "typescript"
+    "native-binary"
   ],
   "bin": {
-    "drop": "./index.ts"
+    "drop": "./bin/drop.mjs"
   },
   "files": [
-    "index.ts",
-    "src"
+    "bin",
+    "scripts"
   ],
   "scripts": {
     "start": "bun run index.ts",
@@ -39,6 +38,7 @@
     "check": "eslint . && tsc --noEmit && tsc --noEmit -p site",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
+    "postinstall": "node scripts/postinstall.mjs",
     "prepare": "husky"
   },
   "devDependencies": {
