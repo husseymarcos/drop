@@ -18,48 +18,66 @@ pub struct PageResponse {
     pub cache_control: bool,
 }
 
-/// Routes one request exactly like the TS RequestDispatcher, minus uploads
-/// and file downloads: static assets, then 404 for any non-GET, then the
-/// root address, then the slug page.
+/// What routing one request can produce: a page to write out, or a
+/// download for the server to stream.
+pub enum DispatchOutcome {
+    Page(PageResponse),
+    Download(DownloadPlan),
+}
+
+/// Routes one request exactly like the TS RequestDispatcher, minus uploads:
+/// static assets, then 404 for any non-GET, then the root address, then
+/// the slug page or its download.
 pub fn dispatch(
     ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
     config: DispatchConfig,
     method: http.Method,
     target: str,
-) -> PageResponse needs { std.sys.Clock } {
+) -> DispatchOutcome needs { std.sys.Clock } {
     let (path, wants_download) = split_target(target)
     if method == http.Method.Get {
         match static_asset(path) {
             .Some(page) => {
-                return PageResponse {
+                return .Page(PageResponse {
                     status: page.status,
                     content_type: page.content_type.clone(),
                     body: page.bytes.clone(),
                     cache_control: false,
-                }
+                })
             }
             .None => {},
         }
     }
     if method != http.Method.Get {
-        return not_found_response()
+        return .Page(not_found_response())
     }
     if path == "/" {
         return dispatch_root(ledger, config, wants_download)
     }
-    show_page(ledger, slug_address(path[1..path.len()].clone()), wants_download)
+    outcome_of(show(ledger, slug_address(path[1..path.len()].clone()), wants_download))
+}
+
+priv fn outcome_of(move outcome: ShowOutcome) -> DispatchOutcome {
+    match outcome {
+        .Page(page) => .Page(page),
+        .Download(plan) => .Download(plan),
+    }
 }
 
 priv fn dispatch_root(
     ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
     config: DispatchConfig,
     wants_download: bool,
-) -> PageResponse needs { std.sys.Clock } {
-    let resp = show_page(ledger, .Root, wants_download)
-    if resp.status == 404 && config.accepts_uploads {
-        root_response(config)
-    } else {
-        resp
+) -> DispatchOutcome needs { std.sys.Clock } {
+    match show(ledger, .Root, wants_download) {
+        .Download(plan) => .Download(plan),
+        .Page(resp) => {
+            if resp.status == 404 && config.accepts_uploads {
+                .Page(root_response(config))
+            } else {
+                .Page(resp)
+            }
+        },
     }
 }
 

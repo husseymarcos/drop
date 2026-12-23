@@ -1,29 +1,64 @@
 namespace drop
 
-/// The page half of the TS DownloadHandler: a live drop renders its ticket,
-/// an expired one answers 410 and an unknown one 404. A live download still
-/// answers 501 until the streaming issue lands.
-pub fn show_page(
+/// One download ready to stream: the file name, MIME type and exact size
+/// for the response head, where the bytes come from, and the activity-log
+/// line the server reports when the download starts.
+pub struct DownloadPlan {
+    pub file_name: str,
+    pub mime_type: str,
+    pub size: u64,
+    pub source: DownloadSource,
+    pub log_message: str,
+}
+
+/// What showing a drop can produce: a page to write out, or a download
+/// for the server to stream under an exact `Content-Length`.
+pub enum ShowOutcome {
+    Page(PageResponse),
+    Download(DownloadPlan),
+}
+
+/// Shows a drop exactly like the TS DownloadHandler: a live drop renders
+/// its ticket page, an expired one answers 410 and an unknown one 404.
+/// A live download yields its plan; a folder still answers 501 until the
+/// tar streaming issue (#30) lands.
+pub fn show(
     ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
     address: DropAddress,
     wants_download: bool,
-) -> PageResponse needs { std.sys.Clock } {
+) -> ShowOutcome needs { std.sys.Clock } {
     let (found, expired) = ledger_lookup(ledger, address)
     match found {
         .Some(drop) => {
-            if wants_download {
-                not_implemented_response()
+            if !wants_download {
+                .Page(download_page_response(drop))
+            } else if is_folder(drop.content.source) {
+                .Page(not_implemented_response())
             } else {
-                download_page_response(drop)
+                .Download(DownloadPlan {
+                    file_name: drop.file_name.clone(),
+                    mime_type: drop.mime_type.clone(),
+                    size: drop.file_size,
+                    source: drop.content.source.clone(),
+                    log_message: "Download started: ${drop.file_name}",
+                })
             }
         },
         .None => {
             if expired {
-                expired_response()
+                .Page(expired_response())
             } else {
-                not_found_response()
+                .Page(not_found_response())
             }
         },
+    }
+}
+
+priv fn is_folder(source: DownloadSource) -> bool {
+    match source {
+        .FolderNear => true,
+        .FileNear { path: _p } => false,
+        .BytesNear { bytes: _b } => false,
     }
 }
 
@@ -64,6 +99,9 @@ pub fn content_disposition(file_name: str) -> str {
     for c in file_name.chars() {
         if c >= 32 && c < 127 && c != 34 && c != 92 {
             fallback.push_byte(c.to_u8())
+        } else if c >= 65536 {
+            fallback.push_byte(95)
+            fallback.push_byte(95)
         } else {
             fallback.push_byte(95)
         }

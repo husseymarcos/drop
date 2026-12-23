@@ -22,15 +22,23 @@ pub fn DropAddress.path(a: DropAddress) -> str {
     }
 }
 
-/// What a drop serves: file name, MIME type, size, and the bytes to send.
-/// Placeholder until the streaming spike (#20) lands: bytes are held in
-/// memory, where the real thing will stream from disk (ADR 0002) through an
-/// opener handed to each download. Uploads already stay in RAM today.
+/// Where a download's bytes come from: a file on disk opened fresh for
+/// every download, bytes already in memory (uploads), or a folder whose
+/// tar stream lands with #30.
+pub enum DownloadSource {
+    FileNear { path: str },
+    BytesNear { bytes: Vec<u8> },
+    FolderNear,
+}
+
+/// What a drop serves: file name, MIME type, size, and where its bytes
+/// come from. Shared files keep only their path here; nothing is read
+/// from disk until a download asks for it (ADR 0002).
 pub struct DropContent {
     pub file_name: str,
     pub mime_type: str,
     pub size: u64,
-    pub bytes: Vec<u8>,
+    pub source: DownloadSource,
 }
 
 /// A single shared resource, reachable until `expires_at`.
