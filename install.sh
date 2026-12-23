@@ -10,21 +10,28 @@ fail() {
   exit 1
 }
 
-case "$(uname -s)" in
+os_name="$(uname -s)"
+case "$os_name" in
   Darwin) os="darwin" ;;
   Linux) os="linux" ;;
-  *) fail "unsupported OS $(uname -s). Use: npm install -g @husseymarcos/drop" ;;
+  MINGW* | MSYS* | CYGWIN* | Windows*)
+    fail "Windows is not supported: there is no Blood build of drop for Windows. Supported: macOS (Apple silicon), Linux (x64, arm64)" ;;
+  *) fail "unsupported OS ${os_name}. Supported: macOS (Apple silicon), Linux (x64, arm64)" ;;
 esac
 
-case "$(uname -m)" in
+arch_name="$(uname -m)"
+case "$arch_name" in
   arm64 | aarch64) arch="arm64" ;;
   x86_64 | amd64) arch="x64" ;;
-  *) fail "unsupported CPU $(uname -m)" ;;
+  *) fail "unsupported CPU ${arch_name}. Supported: arm64, x86_64" ;;
 esac
 
-if [ "$os" = "darwin" ] && [ "$arch" = "x64" ] \
-  && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" = "1" ]; then
-  arch="arm64"
+if [ "$os" = "darwin" ] && [ "$arch" = "x64" ]; then
+  if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" = "1" ]; then
+    arch="arm64"
+  else
+    fail "Intel Macs (macOS x86_64) are not supported: Blood v0.0.19 has no macOS x86_64 build, so there is no drop binary for Intel Macs. Supported: Apple silicon Macs, Linux (x64, arm64)"
+  fi
 fi
 
 asset="drop-${os}-${arch}"
@@ -36,10 +43,29 @@ else
   base="https://github.com/${REPO}/releases/download/${VERSION}"
 fi
 
-command -v curl >/dev/null 2>&1 || fail "curl is required"
+command -v curl >/dev/null 2>&1 || fail "curl is required to download drop"
 
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT INT TERM
+if command -v sha256sum >/dev/null 2>&1; then
+  hash_tool="sha256sum"
+elif command -v shasum >/dev/null 2>&1; then
+  hash_tool="shasum"
+else
+  fail "need sha256sum or shasum to verify the download; install one and retry"
+fi
+
+mkdir -p "$INSTALL_DIR" 2>/dev/null || fail "cannot create install directory ${INSTALL_DIR}; set DROP_INSTALL_DIR to a writable path and retry"
+if [ ! -w "$INSTALL_DIR" ] || [ ! -x "$INSTALL_DIR" ]; then
+  fail "install directory ${INSTALL_DIR} cannot be written to; set DROP_INSTALL_DIR to a writable path and retry"
+fi
+if [ -d "${INSTALL_DIR}/drop" ]; then
+  fail "install destination ${INSTALL_DIR}/drop is a directory; remove it or set DROP_INSTALL_DIR to another path and retry"
+fi
+
+stage_dir="$(mktemp -d "${INSTALL_DIR}/.drop-staged.XXXXXX")" || fail "cannot create a staging area in ${INSTALL_DIR}; set DROP_INSTALL_DIR to a writable path and retry"
+trap 'rm -rf "$stage_dir"' EXIT INT TERM
+tmp="$(mktemp -d)" || fail "cannot create a temporary download directory; check TMPDIR and retry"
+trap 'rm -rf "$tmp"; rm -rf "$stage_dir"' EXIT INT TERM
+staged="${stage_dir}/drop"
 
 printf 'Downloading %s (%s)...\n' "$asset" "$VERSION"
 curl -fsSL "${base}/${asset}" -o "${tmp}/${asset}" || fail "could not download ${base}/${asset}"
@@ -48,18 +74,19 @@ curl -fsSL "${base}/checksums.txt" -o "${tmp}/checksums.txt" || fail "could not 
 expected="$(grep " ${asset}\$" "${tmp}/checksums.txt" | cut -d ' ' -f 1)"
 [ -n "$expected" ] || fail "no checksum listed for ${asset}"
 
-if command -v sha256sum >/dev/null 2>&1; then
+if [ "$hash_tool" = "sha256sum" ]; then
   actual="$(sha256sum "${tmp}/${asset}" | cut -d ' ' -f 1)"
 else
   actual="$(shasum -a 256 "${tmp}/${asset}" | cut -d ' ' -f 1)"
 fi
 [ "$expected" = "$actual" ] || fail "checksum mismatch for ${asset}"
 
-mkdir -p "$INSTALL_DIR"
-chmod +x "${tmp}/${asset}"
-mv "${tmp}/${asset}" "${INSTALL_DIR}/drop"
+cp "${tmp}/${asset}" "$staged"
+chmod +x "$staged"
 
-printf 'Installed drop %s to %s/drop\n' "$("${INSTALL_DIR}/drop" --version)" "$INSTALL_DIR"
+installed_version="$("$staged" --version)" || fail "the new binary does not run on this machine and nothing was installed (on Linux, drop needs glibc 2.36 or newer); see the platform requirements on the release page"
+mv "$staged" "${INSTALL_DIR}/drop"
+printf 'Installed drop %s to %s/drop\n' "$installed_version" "$INSTALL_DIR"
 
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) printf 'Try it: drop ./some-file\n' ;;

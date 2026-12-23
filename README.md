@@ -69,7 +69,7 @@ While Drop runs, the terminal shows a live countdown. Press `q` or `Ctrl-C` to s
 | Bun, no install | `bunx @husseymarcos/drop ./report.pdf` |
 | Manual | Download `drop-<os>-<arch>` from [Releases](https://github.com/husseymarcos/drop/releases) and check it against `checksums.txt`. |
 
-The script installs to `~/.local/bin` (override with `DROP_INSTALL_DIR`) and pins a version with `DROP_VERSION=v1.1.0`. Binaries are published for macOS (arm64, x64) and Linux (x64, arm64). Windows and a Homebrew tap are planned.
+The script installs the native Blood binary to `~/.local/bin` (override with `DROP_INSTALL_DIR`) and pins a version with `DROP_VERSION`, e.g. `DROP_VERSION=v1.1.0-blood.10`. Published binaries: macOS arm64 (Apple silicon; Intel Macs unsupported), Linux x64, and Linux arm64. Windows is not supported. See the platform requirements on the [Releases page](https://github.com/husseymarcos/drop/releases) for glibc and CPU floors.
 
 ## How it works
 
