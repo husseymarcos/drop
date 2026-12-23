@@ -43,3 +43,5 @@ export interface PostinstallResult {
 }
 
 export function runPostinstall(options: PostinstallOptions): Promise<PostinstallResult>;
+
+export function isSourceCheckout(root: string): boolean;

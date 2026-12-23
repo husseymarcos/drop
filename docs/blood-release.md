@@ -128,14 +128,20 @@ both workflows and `blood/AGENTS.md` together.
 ## npm package (#55)
 
 `package.json` publishes `@husseymarcos/drop`. Its `bin` is a small Node
-launcher (`bin/drop.mjs`) that execs the native Blood binary, so
-`npx drop`, `drop receive`, and every flag behave exactly as the binary
+launcher (`bin/drop.mjs`) that execs the native Blood binary, so the
+installed `drop` command (`npx @husseymarcos/drop` without a local
+install), `drop receive`, and every flag behave exactly as the binary
 does. The binary is not packed in the tarball (the `package.json`
 `files` list is just `bin/` and `scripts/`):
 `scripts/postinstall.mjs` downloads it at install time into the
 package's `vendor/drop` (gitignored, never committed), verifies its
 SHA-256 against the release's `checksums.txt`, smoke-runs `--version`,
-and only then installs it — the same discipline as `install.sh`.
+and only then installs it — the same discipline as `install.sh`. In a
+source checkout (`src/` or `.git` present at the package root, neither
+of which the packed tarball contains) the postinstall skips the
+download instead, so `bun install` in a checkout works offline and
+before the checkout's version is tagged; the packed package always
+downloads.
 Platform mapping and failure wording mirror `install.sh`:
 `drop-darwin-arm64`, `drop-linux-x64`, and `drop-linux-arm64` are
 supported (a Rosetta-translated `darwin-x64` host gets the arm64

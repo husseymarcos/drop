@@ -2,7 +2,6 @@
   "name": "@husseymarcos/drop",
   "version": "1.1.0",
   "description": "Share a file over your Wi-Fi with a link and a QR code. The link expires when you are done.",
-  "module": "index.ts",
   "type": "module",
   "license": "MIT",
   "author": "Marcos Hussey",

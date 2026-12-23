@@ -7,6 +7,7 @@ import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  isSourceCheckout,
   parseChecksum,
   resolveAsset,
   resolveDownloadBase,
@@ -205,6 +206,31 @@ describe('parseChecksum', () => {
   it('fails when no checksum is listed for the asset', () => {
     expect(() => parseChecksum('abc  drop-darwin-arm64\n', 'drop-linux-x64'))
       .toThrow(/no checksum listed for drop-linux-x64/);
+  });
+});
+
+describe('isSourceCheckout', () => {
+  async function stagedRoot(markers: string[]): Promise<string> {
+    const root = await mkdtemp(join(tmpdir(), 'drop-source-checkout-test-'));
+    roots.push(root);
+    for (const marker of markers) {
+      if (marker === '.git') {
+        await writeFile(join(root, marker), 'gitdir: elsewhere\n');
+      }
+      else {
+        await mkdir(join(root, marker), { recursive: true });
+      }
+    }
+    return root;
+  }
+
+  it('is false for the packed package shape (bin/ and scripts/ only)', async () => {
+    expect(isSourceCheckout(await stagedRoot(['bin', 'scripts']))).toBe(false);
+  });
+
+  it('is true when src/ or .git is present', async () => {
+    expect(isSourceCheckout(await stagedRoot(['src']))).toBe(true);
+    expect(isSourceCheckout(await stagedRoot(['bin', '.git']))).toBe(true);
   });
 });
 

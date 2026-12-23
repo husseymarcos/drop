@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { get as httpGet } from 'node:http';
 import { get as httpsGet } from 'node:https';
@@ -234,22 +235,31 @@ export async function runPostinstall({
   return { asset, printedVersion, binaryPath };
 }
 
+export function isSourceCheckout(root) {
+  return existsSync(join(root, 'src')) || existsSync(join(root, '.git'));
+}
+
 const entry = process.argv[1];
 const isMain = typeof entry === 'string' && entry.length > 0
   && import.meta.url === pathToFileURL(entry).href;
 
 if (isMain) {
   const root = dirname(dirname(fileURLToPath(import.meta.url)));
-  const manifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
-  try {
-    await runPostinstall({
-      packageVersion: manifest.version,
-      targetDir: join(root, 'vendor'),
-    });
+  if (isSourceCheckout(root)) {
+    console.log('drop install: source checkout detected; skipping the Blood binary download (the packed npm package and install.sh fetch it)');
   }
-  catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    console.error(`drop install: ${message}`);
-    process.exit(1);
+  else {
+    const manifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
+    try {
+      await runPostinstall({
+        packageVersion: manifest.version,
+        targetDir: join(root, 'vendor'),
+      });
+    }
+    catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`drop install: ${message}`);
+      process.exit(1);
+    }
   }
 }
