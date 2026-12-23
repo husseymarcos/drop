@@ -165,9 +165,19 @@ priv fn live_enter_raw(
     live_keys_save_mode(state, mode)
 }
 
+priv fn live_close_poller(
+    state: std.sync.Shared<std.sync.Mutex<LiveKeysState>>,
+) -> () needs { std.sys.Poll } fails { std.sys.IoError } {
+    let taken = live_keys_take_poller(state)
+    if taken is .Some(poller) {
+        std.sys.Poll.close(mut poller)?
+    }
+}
+
 priv fn live_exit_raw(
     state: std.sync.Shared<std.sync.Mutex<LiveKeysState>>,
 ) -> () needs { std.sys.Fs, std.sys.Poll, std.sys.Tty } fails { std.sys.IoError } {
+    defer live_close_poller(state)?
     let saved = live_keys_take_mode(state)
     let .Some(mode) = saved else {
         return ()
@@ -175,10 +185,6 @@ priv fn live_exit_raw(
     let fd = std.sys.Fs.open("/dev/stdin", std.sys.OpenHow.Read)?
     errdefer std.sys.Fs.close_quiet(move fd)
     std.sys.Tty.restore(fd, mode)?
-    let taken = live_keys_take_poller(state)
-    if taken is .Some(poller) {
-        std.sys.Poll.close(mut poller)?
-    }
     std.sys.Fs.close_quiet(move fd)
 }
 
