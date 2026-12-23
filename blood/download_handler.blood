@@ -1,0 +1,114 @@
+namespace drop
+
+/// The page half of the TS DownloadHandler: a live drop renders its ticket,
+/// an expired one answers 410 and an unknown one 404. A live download still
+/// answers 501 until the streaming issue lands.
+pub fn show_page(
+    ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
+    address: DropAddress,
+    wants_download: bool,
+) -> PageResponse needs { std.sys.Clock } {
+    let (found, expired) = ledger_lookup(ledger, address)
+    match found {
+        .Some(drop) => {
+            if wants_download {
+                not_implemented_response()
+            } else {
+                download_page_response(drop)
+            }
+        },
+        .None => {
+            if expired {
+                expired_response()
+            } else {
+                not_found_response()
+            }
+        },
+    }
+}
+
+priv fn ledger_lookup(
+    ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
+    address: DropAddress,
+) -> (Option<Drop>, bool) needs { std.sys.Clock } {
+    ledger.with_mutex { mut l => (DropLedger.resolve(l, address), DropLedger.has_expired(l, address)) }
+}
+
+priv fn download_page_response(drop: Drop) -> PageResponse {
+    let html: str = render_template(
+        .Download,
+        TemplateContext {
+            filename: .Some(drop.file_name.clone()),
+            size: .Some(drop.size_label()),
+            path: .Some(drop.address.path()),
+            expires_at: .Some(format_iso8601(drop.expires_at)),
+        },
+    )
+    html_response(html, 200)
+}
+
+priv fn not_implemented_response() -> PageResponse {
+    PageResponse {
+        status: 501,
+        content_type: "text/plain; charset=utf-8",
+        body: std.bytes.of_str("Not Implemented\n"),
+        cache_control: true,
+    }
+}
+
+/// The `Content-Disposition` for a download, byte for byte as the TS handler
+/// builds it: ASCII fallback with quotes and backslashes folded to `_`, plus
+/// the UTF-8 `filename*` with percent-encoded bytes.
+pub fn content_disposition(file_name: str) -> str {
+    let fallback = std.bytes.Bytes.new()
+    for c in file_name.chars() {
+        if c >= 32 && c < 127 && c != 34 && c != 92 {
+            fallback.push_byte(c.to_u8())
+        } else {
+            fallback.push_byte(95)
+        }
+    }
+    let encoded = std.bytes.Bytes.new()
+    for i in 0..file_name.len() {
+        let b: u8 = file_name.byte(i)
+        if dl_unreserved(b) {
+            encoded.push_byte(b)
+        } else {
+            encoded.push_byte(37)
+            dl_push_hex(mut encoded, b / 16)
+            dl_push_hex(mut encoded, b % 16)
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("attachment; filename=\"")
+    out.push_bytes(fallback.view_of())
+    out.push_str("\"; filename*=UTF-8''")
+    out.push_bytes(encoded.view_of())
+    try { out.to_str()? } catch { std.Malformed { .. } => file_name.clone() }
+}
+
+/// The hand-written download response head, exactly as the TS server sends it.
+pub fn download_head(file_name: str, mime_type: str, size: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 200 OK\r\nContent-Type: ")
+    out.push_str(mime_type)
+    out.push_str("\r\nContent-Disposition: ")
+    out.push_str(content_disposition(file_name))
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(size)
+    out.push_str("\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
+    try { out.to_str()? } catch { std.Malformed { .. } => "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" }
+}
+
+priv fn dl_unreserved(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) ||
+        b == 45 || b == 95 || b == 46 || b == 33 || b == 126 || b == 42 || b == 39 || b == 40 || b == 41
+}
+
+priv fn dl_push_hex(mut out: std.bytes.Bytes, nibble: u8) {
+    if nibble < 10 {
+        out.push_byte(48 + nibble)
+    } else {
+        out.push_byte(65 + nibble - 10)
+    }
+}
