@@ -14,7 +14,7 @@ priv fn tmp_file(leaf: str, name: str) -> str needs { std.sys.Env, std.sys.Fs } 
 priv fn tmp_cleanup(path: str) needs { std.sys.Fs } {
     let _removed = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
     let parent: str = std.path.parent(path) ?? ""
-    if !parent.is_empty() {
+    if base_name(parent).starts_with("drop29-") {
         let _removed_dir = try { std.sys.Fs.remove(parent)?; true } catch { std.sys.IoError { .. } => false }
     }
 }
@@ -147,10 +147,24 @@ test "mime types match the values bun reports" {
     assert mime_type_for(".hidden.txt") == "text/plain;charset=utf-8"
 }
 
+test "a dotfile named only by its extension loads as octet stream" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test } {
+        let path = tmp_file("dropdot", ".txt")?
+        std.sys.Fs.write(path, std.bytes.of_str("x"))?
+        let content = load_file(path)?
+        assert content.file_name == ".txt"
+        assert content.size == 1
+        assert content.mime_type == "application/octet-stream"
+        tmp_cleanup(path)
+    }
+}
+
 test "unknown extensions fall back to octet stream" {
     assert mime_type_for("README") == "application/octet-stream"
     assert mime_type_for(".gitignore") == "application/octet-stream"
     assert mime_type_for(".txt") == "application/octet-stream"
+    assert mime_type_for("./.txt") == "application/octet-stream"
+    assert mime_type_for("/tmp/.txt") == "application/octet-stream"
     assert mime_type_for("trailing.") == "application/octet-stream"
     assert mime_type_for("mystery.qqq") == "application/octet-stream"
     assert mime_type_for("script.py") == "application/octet-stream"

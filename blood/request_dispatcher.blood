@@ -18,13 +18,6 @@ pub struct PageResponse {
     pub cache_control: bool,
 }
 
-/// What routing one request can produce: a page to write out, or a
-/// download for the server to stream.
-pub enum DispatchOutcome {
-    Page(PageResponse),
-    Download(DownloadPlan),
-}
-
 /// Routes one request exactly like the TS RequestDispatcher, minus uploads:
 /// static assets, then 404 for any non-GET, then the root address, then
 /// the slug page or its download.
@@ -33,7 +26,7 @@ pub fn dispatch(
     config: DispatchConfig,
     method: http.Method,
     target: str,
-) -> DispatchOutcome needs { std.sys.Clock } {
+) -> ShowOutcome needs { std.sys.Clock } {
     let (path, wants_download) = split_target(target)
     if method == http.Method.Get {
         match static_asset(path) {
@@ -54,21 +47,14 @@ pub fn dispatch(
     if path == "/" {
         return dispatch_root(ledger, config, wants_download)
     }
-    outcome_of(show(ledger, slug_address(path[1..path.len()].clone()), wants_download))
-}
-
-priv fn outcome_of(move outcome: ShowOutcome) -> DispatchOutcome {
-    match outcome {
-        .Page(page) => .Page(page),
-        .Download(plan) => .Download(plan),
-    }
+    show(ledger, slug_address(path[1..path.len()].clone()), wants_download)
 }
 
 priv fn dispatch_root(
     ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
     config: DispatchConfig,
     wants_download: bool,
-) -> DispatchOutcome needs { std.sys.Clock } {
+) -> ShowOutcome needs { std.sys.Clock } {
     match show(ledger, .Root, wants_download) {
         .Download(plan) => .Download(plan),
         .Page(resp) => {

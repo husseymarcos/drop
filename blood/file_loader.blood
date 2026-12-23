@@ -36,7 +36,7 @@ priv fn file_content(path: str, size: u64) -> DropContent {
 }
 
 priv fn resolved_kind_size(path: str) -> (std.sys.FileKind, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
     let st = try { std.sys.Fs.stat_fd(fd)? } catch { e => {
         std.sys.Fs.close_quiet(move fd)
         fail e
@@ -116,22 +116,11 @@ pub fn base_name(path: str) -> str {
 
 /// The MIME type Bun reports for a file name: the probed values for common
 /// extensions, `application/octet-stream` for everything else. The
-/// extension is the text after the last dot, matched case-insensitively;
-/// a leading dot (dotfiles) or a trailing dot means no extension.
+/// extension comes from `std.path.extension` (the basename's last dot,
+/// excluding a dotfile's leading dot), matched case-insensitively.
 pub fn mime_type_for(file_name: str) -> str {
-    let dot: u64 = 0
-    let seen = false
-    for i in 0..file_name.len() {
-        if file_name.byte(i) == 46 {
-            dot = i
-            seen = true
-        }
-    }
-    if !seen || dot == 0 || dot + 1 >= file_name.len() {
-        return "application/octet-stream"
-    }
-    let ext = lower_ascii(file_name[dot + 1..file_name.len()].clone())
-    match ext {
+    let ext = try { std.path.extension(file_name)? } catch { NotFound { .. } => return "application/octet-stream" }
+    match std.text.ascii_lower_str(ext) {
         "txt" => "text/plain;charset=utf-8",
         "html" => "text/html;charset=utf-8",
         "htm" => "text/html;charset=utf-8",
@@ -225,17 +214,4 @@ pub fn mime_type_for(file_name: str) -> str {
         "nfo" => "text/x-nfo",
         _ => "application/octet-stream",
     }
-}
-
-priv fn lower_ascii(text: str) -> str {
-    let out = std.bytes.Bytes.new()
-    for i in 0..text.len() {
-        let b: u8 = text.byte(i)
-        if b >= 65 && b < 91 {
-            out.push_byte(b + 32)
-        } else {
-            out.push_byte(b)
-        }
-    }
-    try { out.to_str()? } catch { std.Malformed { .. } => text.clone() }
 }
