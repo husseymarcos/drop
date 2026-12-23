@@ -1,0 +1,82 @@
+namespace drop.cli
+
+test "format remaining as clock" {
+    assert format_remaining(299400) == "5:00"
+    assert format_remaining(61000) == "1:01"
+    assert format_remaining(3723000) == "1:02:03"
+    assert format_remaining(-5) == "0:00"
+    assert format_remaining(0) == "0:00"
+    assert format_remaining(999) == "0:01"
+    assert format_remaining(60000) == "1:00"
+    assert format_remaining(3600000) == "1:00:00"
+}
+
+test "share card alias first then lan" {
+    let card = render_share_card(
+        "report.pdf · 2.4 MB",
+        ShareUrls {
+            lan_url: "http://192.168.1.15/",
+            alias_url: .Some("http://john.local/"),
+        },
+        "QR",
+    )
+    assert card == "\nQR\n\n  report.pdf · 2.4 MB\n\n  http://john.local/\n  http://192.168.1.15/   (use this one if the .local name does not open)\n\n  Scan the code or open the link on a device on the same Wi-Fi.\n  Press q or Ctrl-C to stop sharing.\n"
+}
+
+test "share card lan only" {
+    let card = render_share_card(
+        "report.pdf · 2.4 MB",
+        ShareUrls { lan_url: "http://192.168.1.15/slug", alias_url: .None },
+        "QR",
+    )
+    assert card == "\nQR\n\n  report.pdf · 2.4 MB\n\n  http://192.168.1.15/slug\n\n  Scan the code or open the link on a device on the same Wi-Fi.\n  Press q or Ctrl-C to stop sharing.\n"
+}
+
+test "live status without tty writes no escapes" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let status = LiveStatus.new(300000000000)
+        status.start()?
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        status.log("hello")?
+        assert std.sys.Stdio.Capture.stdout_text()? == "  hello\n"
+        status.stop()?
+        assert std.sys.Stdio.Capture.stdout_text()? == "  hello\n"
+    }
+}
+
+test "live status log clears and redraws countdown" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        let status = LiveStatus.new(300000000000)
+        status.start()?
+        assert std.sys.Stdio.Capture.stdout_text()? == "\r\x1b[2K  Link expires in 5:00"
+        std.sys.Stdio.Capture.clear_stdout()
+        status.log("hello")?
+        assert std.sys.Stdio.Capture.stdout_text()? == "\r\x1b[2K  hello\n\r\x1b[2K  Link expires in 5:00"
+        std.sys.Stdio.Capture.clear_stdout()
+        status.stop()?
+        assert std.sys.Stdio.Capture.stdout_text()? == "\r\x1b[2K"
+        status.log("after stop")?
+        assert std.sys.Stdio.Capture.stdout_text()? == "\r\x1b[2K\r\x1b[2K  after stop\n"
+    }
+}
+
+test "ticker before start renders countdown then stops on cancel" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Stdio.Capture.set_tty(true)
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        source.cancel()
+        tick_until(300000000000, source.token())
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "ticker without tty does nothing" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        tick_until(300000000000, source.token())
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}

@@ -1,0 +1,127 @@
+namespace drop.cli
+
+priv fn pad2(n: i64) -> str {
+    if n < 10 {
+        "0$n"
+    } else {
+        "$n"
+    }
+}
+
+pub fn format_remaining(ms: i64) -> str {
+    let total: i64 = if ms <= 0 {
+        0
+    } else {
+        (ms + 999) / 1000
+    }
+    let hours = total / 3600
+    let minutes = (total % 3600) / 60
+    let seconds = total % 60
+    if hours > 0 {
+        "$hours:${pad2(minutes)}:${pad2(seconds)}"
+    } else {
+        "$minutes:${pad2(seconds)}"
+    }
+}
+
+pub fn render_share_card(title: str, urls: ShareUrls, qr: str) -> str {
+    let out = "\n$qr\n\n  $title\n\n"
+    match urls.alias_url {
+        .Some(alias_url) => {
+            out.push("  $alias_url\n")
+            out.push("  ${urls.lan_url}   (use this one if the .local name does not open)\n")
+        }
+        .None => {
+            out.push("  ${urls.lan_url}\n")
+        }
+    }
+    out.push("\n  Scan the code or open the link on a device on the same Wi-Fi.\n")
+    out.push("  Press q or Ctrl-C to stop sharing.\n")
+    out
+}
+
+@derive(Copy)
+pub struct LiveStatus {
+    priv expires_at_ns: u64,
+    priv active: bool,
+}
+
+pub fn LiveStatus.new(expires_at_ns: u64) -> LiveStatus {
+    LiveStatus { expires_at_ns, active: false }
+}
+
+priv fn remaining_text(expires_at_ns: u64) -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let ms: i64 = if expires_at_ns > now {
+        ((expires_at_ns - now + 999999) / 1000000).to_i64()
+    } else {
+        0
+    }
+    format_remaining(ms)
+}
+
+priv fn write_clear() -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("\r\x1b[2K")?
+}
+
+priv fn render_countdown(expires_at_ns: u64) -> () needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let left = remaining_text(expires_at_ns)
+    std.sys.Stdio.write_out("\r\x1b[2K  Link expires in $left")?
+}
+
+pub fn LiveStatus.start(mut s: LiveStatus) -> () needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.sys.Stdio.is_tty(1) {
+        return ()
+    }
+    render_countdown(s.expires_at_ns)?
+    s.active = true
+}
+
+pub fn LiveStatus.log(mut s: LiveStatus, message: str) -> () needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    if std.sys.Stdio.is_tty(1) {
+        write_clear()?
+    }
+    std.sys.Stdio.write_out("  $message\n")?
+    if s.active {
+        render_countdown(s.expires_at_ns)?
+    }
+}
+
+pub fn LiveStatus.stop(mut s: LiveStatus) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    s.active = false
+    if std.sys.Stdio.is_tty(1) {
+        write_clear()?
+    }
+}
+
+pub fn tick_until(
+    expires_at_ns: u64,
+    token: std.tasks.CancelToken,
+) -> () needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(1) {
+        return ()
+    }
+    loop {
+        if token.is_cancelled() {
+            return ()
+        }
+        let cancelled = try {
+            std.tasks.sleep(std.time.seconds(1))?
+            false
+        } catch {
+            std.tasks.Cancelled { .. } => true
+        }
+        if cancelled {
+            return ()
+        }
+        let failed = try {
+            render_countdown(expires_at_ns)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+        }
+        if failed {
+            return ()
+        }
+    }
+}

@@ -1,0 +1,243 @@
+namespace drop.cli
+
+@derive(Copy, Eq)
+pub enum StopReason {
+    Expired,
+    Interrupted,
+    Quit,
+}
+
+pub service Keyboard default Keyboard.Live {
+    fn is_tty() -> bool
+    fn enter_raw() -> () fails { std.sys.IoError }
+    fn exit_raw() -> () fails { std.sys.IoError }
+    fn read_chunk() -> Option<Vec<u8>> fails { std.sys.IoError }
+}
+
+priv fn exit_raw_when(on: bool) -> () needs { Keyboard } fails { std.sys.IoError } {
+    if on {
+        Keyboard.exit_raw()?
+    }
+}
+
+priv fn classify_chunk(chunk: [u8]) -> Option<StopReason> {
+    for b in chunk {
+        if b == 3u8 {
+            return .Some(StopReason.Interrupted)
+        }
+    }
+    for b in chunk {
+        if b == 113u8 || b == 81u8 {
+            return .Some(StopReason.Quit)
+        }
+    }
+    .None
+}
+
+pub fn wait_for_stop(
+    duration: std.time.Duration,
+) -> StopReason needs { std.sys.Clock, std.sys.Signals, std.tasks.Tasks, Keyboard } fails { std.sys.IoError } {
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer std.sys.SignalWatcher.close(move watcher)?
+    let interactive = Keyboard.is_tty()
+    if interactive {
+        Keyboard.enter_raw()?
+    }
+    defer exit_raw_when(interactive)?
+    let start = std.sys.Clock.now()
+    let span: u64 = if duration.ns > 0 {
+        duration.ns.to_u64()
+    } else {
+        0
+    }
+    let deadline: u64 = if span > std.u64.MAX - start {
+        std.u64.MAX
+    } else {
+        start + span
+    }
+    loop {
+        if std.sys.Signals.try_recv(watcher)? is .Some(_) {
+            return StopReason.Interrupted
+        }
+        if interactive {
+            match Keyboard.read_chunk()? {
+                .Some(chunk) => {
+                    if classify_chunk(chunk) is .Some(reason) {
+                        return reason
+                    }
+                }
+                .None => {}
+            }
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return StopReason.Expired
+        }
+        let remaining = deadline - now
+        let slice: u64 = if remaining < 50000000 {
+            remaining
+        } else {
+            50000000
+        }
+        let cancelled = try {
+            std.tasks.sleep(std.time.nanos(slice))?
+            false
+        } catch {
+            std.tasks.Cancelled { .. } => true
+        }
+        if cancelled {
+            return StopReason.Interrupted
+        }
+    }
+}
+
+priv struct LiveKeysState {
+    mode: Option<std.sys.TtyMode>,
+    poller: Option<std.sys.Poller>,
+    registered: bool,
+}
+
+priv fn live_keys_empty() -> LiveKeysState {
+    LiveKeysState { mode: .None, poller: .None, registered: false }
+}
+
+@inline
+priv fn live_keys_save_mode(
+    state: std.sync.Shared<std.sync.Mutex<LiveKeysState>>,
+    mode: std.sys.TtyMode,
+) {
+    std.sync.Shared.with_mutex<LiveKeysState, ()>(state, |mut s: LiveKeysState| {
+        s.mode = .Some(mode)
+    })
+}
+
+@inline
+priv fn live_keys_take_mode(
+    state: std.sync.Shared<std.sync.Mutex<LiveKeysState>>,
+) -> Option<std.sys.TtyMode> {
+    std.sync.Shared.with_mutex<LiveKeysState, Option<std.sys.TtyMode>>(state, |mut s: LiveKeysState| -> Option<std.sys.TtyMode> {
+        std.mem.take(mut s.mode)
+    })
+}
+
+@inline
+priv fn live_keys_needs_poller(state: std.sync.Shared<std.sync.Mutex<LiveKeysState>>) -> bool {
+    std.sync.Shared.with_mutex<LiveKeysState, bool>(state, |mut s: LiveKeysState| -> bool {
+        s.poller.is_none() || !s.registered
+    })
+}
+
+@inline
+priv fn live_keys_store_poller(
+    state: std.sync.Shared<std.sync.Mutex<LiveKeysState>>,
+    move poller: std.sys.Poller,
+) {
+    std.sync.Shared.with_mutex<LiveKeysState, ()>(state, |mut s: LiveKeysState| {
+        s.poller = .Some(poller)
+        s.registered = true
+    })
+}
+
+@inline
+priv fn live_keys_take_poller(
+    state: std.sync.Shared<std.sync.Mutex<LiveKeysState>>,
+) -> Option<std.sys.Poller> {
+    std.sync.Shared.with_mutex<LiveKeysState, Option<std.sys.Poller>>(state, |mut s: LiveKeysState| -> Option<std.sys.Poller> {
+        std.mem.take(mut s.poller)
+    })
+}
+
+@inline
+priv fn live_keys_put_poller(
+    state: std.sync.Shared<std.sync.Mutex<LiveKeysState>>,
+    move poller: std.sys.Poller,
+) {
+    std.sync.Shared.with_mutex<LiveKeysState, ()>(state, |mut s: LiveKeysState| {
+        s.poller = .Some(poller)
+    })
+}
+
+priv fn live_enter_raw(
+    state: std.sync.Shared<std.sync.Mutex<LiveKeysState>>,
+) -> () needs { std.sys.Fs, std.sys.Tty } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("/dev/stdin", std.sys.OpenHow.Read)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let mode = std.sys.Tty.raw_mode(fd)?
+    std.sys.Fs.close_quiet(move fd)
+    live_keys_save_mode(state, mode)
+}
+
+priv fn live_exit_raw(
+    state: std.sync.Shared<std.sync.Mutex<LiveKeysState>>,
+) -> () needs { std.sys.Fs, std.sys.Tty } fails { std.sys.IoError } {
+    let saved = live_keys_take_mode(state)
+    let .Some(mode) = saved else {
+        return ()
+    }
+    let fd = std.sys.Fs.open("/dev/stdin", std.sys.OpenHow.Read)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Tty.restore(fd, mode)?
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn live_ensure_poller(
+    state: std.sync.Shared<std.sync.Mutex<LiveKeysState>>,
+) -> () needs { std.sys.Poll } fails { std.sys.IoError } {
+    if !live_keys_needs_poller(state) {
+        return ()
+    }
+    let poller = std.sys.Poll.open()?
+    std.sys.Poll.register(
+        mut poller,
+        0,
+        std.sys.Token { raw: 1 },
+        std.sys.Interest.of(std.sys.InterestFlag.Readable),
+    )?
+    live_keys_store_poller(state, move poller)
+}
+
+priv fn live_read_chunk(
+    state: std.sync.Shared<std.sync.Mutex<LiveKeysState>>,
+) -> Option<Vec<u8>> needs { std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError } {
+    live_ensure_poller(state)?
+    let taken = live_keys_take_poller(state)
+    let .Some(poller) = taken else {
+        return .None
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let ready = std.sys.Poll.wait(mut poller, mut events, .Some(0))?
+    live_keys_put_poller(state, move poller)
+    if ready == 0 {
+        return .None
+    }
+    let wanted = std.sys.Token { raw: 1 }
+    for event in events {
+        if event.token == wanted && event.readable {
+            let buf = std.bytes.Bytes.new()
+            let got = std.sys.Stdio.read_in(mut buf)?
+            if got == 0 {
+                return .None
+            }
+            let bytes: Vec<u8> = buf.view_of().to_vec()
+            return .Some(bytes)
+        }
+    }
+    .None
+}
+
+pub layer Keyboard.Live: Keyboard needs { std.sys.Fs, std.sys.Poll, std.sys.Stdio, std.sys.Tty } {
+    let state: std.sync.Shared<std.sync.Mutex<LiveKeysState>> =
+        std.sync.Shared.new_mutex<LiveKeysState>(live_keys_empty())
+    fn is_tty() -> bool {
+        std.sys.Stdio.is_tty(0)
+    }
+    fn enter_raw() -> () fails { std.sys.IoError } {
+        live_enter_raw(state)?
+    }
+    fn exit_raw() -> () fails { std.sys.IoError } {
+        live_exit_raw(state)?
+    }
+    fn read_chunk() -> Option<Vec<u8>> fails { std.sys.IoError } {
+        live_read_chunk(state)?
+    }
+}
