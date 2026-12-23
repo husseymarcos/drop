@@ -14,15 +14,25 @@ path for `main`. Nothing here changes `src/` behavior.
 
 | Trigger | Effect |
 |---|---|
-| Push a `v*` tag | Stable release. The tag must be exactly `v<package.json version>` or the run fails before building. Publishes a GitHub Release with all assets and `checksums.txt`. |
+| Push tag `v<version>` | Stable release. The tag must be exactly `v<package.json version>` or the run fails before building. Publishes a GitHub Release with all assets and `checksums.txt`. |
+| Push tag `v<version>-<suffix>` | Prerelease (for example `v1.1.0-blood.1`). Same build, smoke, and publish jobs, marked prerelease. Any other `v*` tag fails before building. |
 | `workflow_dispatch` with `publish=false` (default) | Dry run: build, smoke-test, checksum, and upload the artifacts to the run. Creates no GitHub Release and no tag. Use this to prove a release candidate. |
-| `workflow_dispatch` with `publish=true` and `prerelease_tag=v<version>-<suffix>` | Prerelease. Publishes a GitHub prerelease under that tag (for example `v1.1.0-blood.1`). The tag must start with `v<package.json version>-`. |
+| `workflow_dispatch` with `publish=true` and `prerelease_tag=v<version>-<suffix>` | Prerelease without pushing a tag first; the release job creates the tag at the dispatched ref. |
 
-Both publishing paths share the same build, smoke, and publish jobs; only
-the tag and prerelease flag differ. The tag-push path is exercised for the
-first time at cutover (see below) — before cutover, pushing a real `v*`
-tag would also fire the Bun release workflow, so release candidates are
-proven with dispatch dry runs and prereleases instead.
+All publishing paths share the same build, smoke, and publish jobs; only
+the tag and prerelease flag differ. Two facts shape how releases are
+proven before cutover:
+
+- GitHub only registers a workflow for `workflow_dispatch` once its file
+  has run from the default branch, so dispatch is unavailable from
+  `blood-rewrite` until cutover. Pre-cutover proof therefore uses a
+  suffixed prerelease tag (for example `v1.1.0-blood.1`), which runs the
+  identical jobs.
+- Any `v*` tag also fires the Bun release workflow on `main`'s history.
+  For a suffixed prerelease tag its tag-matches-`package.json` check
+  fails and it publishes nothing — one expected red run, no Bun release.
+  The only tag that must never be pushed before cutover is an exact
+  `v<version>` stable tag, which would publish a Bun release.
 
 ## Versioning
 
@@ -115,10 +125,19 @@ not retire the Bun release path. The maintainer cutover is:
 
 ## Dry run
 
-Actions → "Blood Release" → Run workflow on `blood-rewrite` with
-`publish=false`, or from a checkout:
+Before cutover, prove a release candidate with a suffixed prerelease tag
+(identical jobs; see Triggers above):
 
 ```sh
-gh workflow run blood-release.yml --ref blood-rewrite -f publish=false
+git push origin v1.1.0-blood.1   # adjust the suffix; never push an exact v<version> tag pre-cutover
+gh run watch --workflow=blood-release.yml
+gh release view v1.1.0-blood.1   # assets + checksums.txt
+```
+
+After cutover (workflow file on the default branch), a no-publish dry run
+is also available:
+
+```sh
+gh workflow run blood-release.yml --ref main -f publish=false
 gh run watch   # then check the uploaded blood-release-assets artifact
 ```
