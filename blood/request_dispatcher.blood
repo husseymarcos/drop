@@ -1,0 +1,159 @@
+namespace drop
+
+/// What the dispatcher needs beyond the ledger: whether uploads are open
+/// (receive mode shows the landing page at `/`) and when that page expires.
+@derive(Copy)
+pub struct DispatchConfig {
+    pub accepts_uploads: bool,
+    pub root_expires_at: std.time.Timestamp,
+}
+
+/// One answer ready to write on the wire: status, content type, body bytes,
+/// and whether it carries `Cache-Control: no-store` (every HTML page does;
+/// static assets do not, as in the TS server).
+pub struct PageResponse {
+    pub status: u64,
+    pub content_type: str,
+    pub body: Vec<u8>,
+    pub cache_control: bool,
+}
+
+/// Routes one request exactly like the TS RequestDispatcher, minus uploads
+/// and file downloads: static assets, then 404 for any non-GET, then the
+/// root address, then the slug page.
+pub fn dispatch(
+    ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
+    config: DispatchConfig,
+    method: http.Method,
+    target: str,
+) -> PageResponse needs { std.sys.Clock } {
+    let (path, wants_download) = split_target(target)
+    if method == http.Method.Get {
+        match static_asset(path) {
+            .Some(page) => {
+                return PageResponse {
+                    status: page.status,
+                    content_type: page.content_type.clone(),
+                    body: page.bytes.clone(),
+                    cache_control: false,
+                }
+            }
+            .None => {},
+        }
+    }
+    if method != http.Method.Get {
+        return not_found_response()
+    }
+    if path == "/" {
+        return dispatch_root(ledger, config, wants_download)
+    }
+    show_page(ledger, slug_address(path[1..path.len()].clone()), wants_download)
+}
+
+priv fn dispatch_root(
+    ledger: std.sync.Shared<std.sync.Mutex<DropLedger>>,
+    config: DispatchConfig,
+    wants_download: bool,
+) -> PageResponse needs { std.sys.Clock } {
+    let resp = show_page(ledger, .Root, wants_download)
+    if resp.status == 404 && config.accepts_uploads {
+        root_response(config)
+    } else {
+        resp
+    }
+}
+
+priv fn root_response(config: DispatchConfig) -> PageResponse {
+    let html: str = render_template(
+        .Root,
+        TemplateContext {
+            filename: .None,
+            size: .None,
+            path: .None,
+            expires_at: .Some(format_iso8601(config.root_expires_at)),
+        },
+    )
+    html_response(html, 200)
+}
+
+pub fn not_found_response() -> PageResponse {
+    let page = render_not_found()
+    PageResponse {
+        status: page.status,
+        content_type: page.content_type.clone(),
+        body: page.bytes.clone(),
+        cache_control: true,
+    }
+}
+
+priv fn expired_response() -> PageResponse {
+    let page = render_expired()
+    PageResponse {
+        status: page.status,
+        content_type: page.content_type.clone(),
+        body: page.bytes.clone(),
+        cache_control: true,
+    }
+}
+
+priv fn html_response(html: str, status: u64) -> PageResponse {
+    PageResponse {
+        status: status,
+        content_type: "text/html; charset=utf-8",
+        body: std.bytes.of_str(html),
+        cache_control: true,
+    }
+}
+
+priv fn split_target(target: str) -> (str, bool) {
+    let q = try { target.find("?")? } catch { NotFound { .. } => target.len() }
+    let path = target[0..q].clone()
+    let wants_download = false
+    if q < target.len() {
+        let query = target[q + 1..target.len()].clone()
+        for part in query.split("&") {
+            if download_value(part) is .Some(value) {
+                wants_download = value == "1"
+                break
+            }
+        }
+    }
+    (path, wants_download)
+}
+
+priv fn download_value(part: str) -> Option<str> {
+    let eq = try { part.find("=")? } catch { NotFound { .. } => part.len() }
+    let key: view str = part[0..eq]
+    if key != "download" {
+        return .None
+    }
+    if eq >= part.len() {
+        return .Some("")
+    }
+    .Some(part[eq + 1..part.len()].clone())
+}
+
+/// Formats a timestamp the way `Date.toISOString()` does in the TS server:
+/// UTC, millisecond precision, `Z` suffix.
+pub fn format_iso8601(ts: std.time.Timestamp) -> str {
+    let base: str = std.time.format_civil(std.time.utc(ts), "%FT%T")
+    let total_ms: i64 = floor_div(ts.ns, 1000000)
+    let ms: i64 = total_ms - floor_div(total_ms, 1000) * 1000
+    "$base.${pad3(ms)}Z"
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b
+    let r: i64 = a % b
+    if r < 0 { q - 1 } else { q }
+}
+
+priv fn pad3(v: i64) -> str {
+    if v < 10 {
+        "00$v"
+    } else if v < 100 {
+        "0$v"
+    } else {
+        "$v"
+    }
+}

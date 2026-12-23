@@ -66,9 +66,10 @@ jobs:
       - name: Embedded views match src/views
         run: python3 blood/generate_views.py --check
 
-      - name: Check, lint, test and build
+      - name: Fetch pinned deps, check, lint, test and build
         working-directory: blood
         run: |
+          blood pkg fetch
           blood check
           blood lint
           blood test
