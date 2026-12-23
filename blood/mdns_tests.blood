@@ -1,0 +1,698 @@
+namespace drop.mdns
+
+priv fn push_u16(mut out: Vec<u8>, v: u64) {
+    out.push(((v >> 8) & 255).to_u8())
+    out.push((v & 255).to_u8())
+}
+
+priv fn push_name(mut out: Vec<u8>, name: str) {
+    for label in name.split(".") {
+        out.push(label.len().to_u8())
+        for b in std.bytes.of_str(label) {
+            out.push(b)
+        }
+    }
+    out.push(0u8)
+}
+
+priv fn query_for(name: str, qtype: u64, qclass: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_u16(mut out, 4660)
+    push_u16(mut out, 0)
+    push_u16(mut out, 1)
+    push_u16(mut out, 0)
+    push_u16(mut out, 0)
+    push_u16(mut out, 0)
+    push_name(mut out, name)
+    push_u16(mut out, qtype)
+    push_u16(mut out, qclass)
+    out
+}
+
+priv fn patched_byte(bytes: Vec<u8>, at: u64, value: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..bytes.len() {
+        if i == at {
+            out.push(value)
+        } else {
+            out.push(bytes.get_cloned(i) ?? 0u8)
+        }
+    }
+    out
+}
+
+priv fn empty_packet() -> Packet {
+    Packet { id: 0, flags: 0, questions: [], answers: [], authorities: [], additionals: [] }
+}
+
+test "mdns host builds .local names" {
+    assert mdns_host("john") == "john.local"
+    assert mdns_host("marcos-laptop") == "marcos-laptop.local"
+}
+
+test "decode a plain a query" {
+    let bytes = query_for("john.local", 1, 1)
+    let pkt = decode_packet(bytes.view_of()).unwrap_or(empty_packet())
+    assert pkt.id == 4660
+    assert pkt.flags == 0
+    assert pkt.questions.len() == 1
+    let q = pkt.questions.get_cloned(0) ?? Question { name: "", labels: [], qtype: 0, qclass: 0 }
+    assert q.name == "john.local"
+    assert q.qtype == 1
+    assert q.qclass == 1
+}
+
+test "decode follows compression pointers" {
+    let out: Vec<u8> = query_for("john.local", 1, 1)
+    // Second question: label "www" + pointer to offset 12 ("john.local").
+    out.push(3u8)
+    for b in std.bytes.of_str("www") {
+        out.push(b)
+    }
+    out.push(192u8)
+    out.push(12u8)
+    push_u16(mut out, 28)
+    push_u16(mut out, 1)
+    let patched = patched_byte(out, 5, 2u8)
+    let pkt = decode_packet(patched.view_of()).unwrap_or(empty_packet())
+    assert pkt.questions.len() == 2
+    let q = pkt.questions.get_cloned(1) ?? Question { name: "", labels: [], qtype: 0, qclass: 0 }
+    assert q.name == "www.john.local"
+    assert q.qtype == 28
+}
+
+test "decode rejects short and truncated packets" {
+    let empty: Vec<u8> = []
+    assert decode_packet(empty.view_of()).is_none()
+    let tiny: Vec<u8> = [0u8, 1u8, 2u8]
+    assert decode_packet(tiny.view_of()).is_none()
+    // Header promises one question, bytes end inside the name.
+    let trunc: Vec<u8> = []
+    push_u16(mut trunc, 1)
+    push_u16(mut trunc, 0)
+    push_u16(mut trunc, 1)
+    push_u16(mut trunc, 0)
+    push_u16(mut trunc, 0)
+    push_u16(mut trunc, 0)
+    trunc.push(4u8)
+    trunc.push(106u8)
+    trunc.push(111u8)
+    assert decode_packet(trunc.view_of()).is_none()
+}
+
+priv fn header_with(qd: u64, an: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_u16(mut out, 1)
+    push_u16(mut out, 0)
+    push_u16(mut out, qd)
+    push_u16(mut out, an)
+    push_u16(mut out, 0)
+    push_u16(mut out, 0)
+    out
+}
+
+test "decode rejects compression loops and bad pointers" {
+    // A name that is a pointer to itself.
+    let selfish: Vec<u8> = header_with(1, 0)
+    selfish.push(192u8)
+    selfish.push(12u8)
+    push_u16(mut selfish, 1)
+    push_u16(mut selfish, 1)
+    assert decode_packet(selfish.view_of()).is_none()
+    // Pointer past the end of the packet.
+    let wild: Vec<u8> = header_with(1, 0)
+    wild.push(192u8)
+    wild.push(200u8)
+    push_u16(mut wild, 1)
+    push_u16(mut wild, 1)
+    assert decode_packet(wild.view_of()).is_none()
+    // Reserved label type bits (01).
+    let reserved: Vec<u8> = header_with(1, 0)
+    reserved.push(65u8)
+    reserved.push(65u8)
+    push_u16(mut reserved, 1)
+    push_u16(mut reserved, 1)
+    assert decode_packet(reserved.view_of()).is_none()
+}
+
+priv fn test_service() -> Service {
+    service_for("john", std.sys.Ipv4Addr.from_octets([192u8, 168u8, 1u8, 20u8]), 8080)
+}
+
+priv fn dummy_record() -> Record {
+    Record { name: "", rtype: 0, rclass: 0, ttl: 0, rdata: [] }
+}
+
+priv fn find_record(records: Vec<Record>, rtype: u16) -> Record {
+    for rec in records.view_of() {
+        if rec.rtype == rtype {
+            return rec.clone()
+        }
+    }
+    dummy_record()
+}
+
+
+priv fn first_reply(query: [u8], svc: Service, from_port: u16) -> Option<(Vec<u8>, bool)> {
+    answer_for(query, svc, from_port).get_cloned(0)
+}
+
+priv fn answer_bytes(name: str, qtype: u64, qclass: u64) -> Vec<u8> {
+    let query = query_for(name, qtype, qclass)
+    let pair = first_reply(query.view_of(), test_service(), 5353) ?? (Vec.new<u8>(), true)
+    pair.0
+}
+
+test "answers an a query for the alias host" {
+    let query = query_for("john.local", 1, 1)
+    let pair = first_reply(query.view_of(), test_service(), 5353) ?? (Vec.new<u8>(), true)
+    assert pair.1 == false
+    let pkt = decode_packet(pair.0.view_of()).unwrap_or(empty_packet())
+    assert pkt.id == 0
+    assert pkt.flags == 33792
+    let rec = find_record(pkt.answers, 1)
+    assert rec.name == "john.local"
+    assert rec.rclass == 32769
+    assert rec.ttl == 120
+    let want: Vec<u8> = [192u8, 168u8, 1u8, 20u8]
+    assert rec.rdata == want
+}
+
+test "unicast replies go to ephemeral ports and qu bit queries" {
+    let query = query_for("john.local", 1, 1)
+    let pair = first_reply(query.view_of(), test_service(), 54321) ?? (Vec.new<u8>(), false)
+    assert pair.1 == true
+    let qu_query = query_for("john.local", 1, 32769)
+    let qu_pair = first_reply(qu_query.view_of(), test_service(), 5353) ?? (Vec.new<u8>(), false)
+    assert qu_pair.1 == true
+}
+
+test "ignores other names responses and aaaa queries" {
+    let svc = test_service()
+    let other = query_for("mary.local", 1, 1)
+    assert first_reply(other.view_of(), svc, 5353).is_none()
+    let v6 = query_for("john.local", 28, 1)
+    assert first_reply(v6.view_of(), svc, 5353).is_none()
+    // A response packet (QR bit set) must not be answered.
+    let response: Vec<u8> = answer_bytes("john.local", 1, 1)
+    assert first_reply(response.view_of(), svc, 5353).is_none()
+    // Garbage bytes are ignored, not a crash.
+    let junk: Vec<u8> = [9u8, 9u8, 9u8]
+    assert first_reply(junk.view_of(), svc, 5353).is_none()
+}
+
+test "host matching is case insensitive" {
+    let bytes = answer_bytes("JOHN.LOCAL", 1, 1)
+    let pkt = decode_packet(bytes.view_of()).unwrap_or(empty_packet())
+    assert find_record(pkt.answers, 1).name == "john.local"
+}
+
+test "answers srv for the service instance" {
+    let bytes = answer_bytes("Drop john._http._tcp.local", 33, 1)
+    let pkt = decode_packet(bytes.view_of()).unwrap_or(empty_packet())
+    let rec = find_record(pkt.answers, 33)
+    assert rec.name == "Drop john._http._tcp.local"
+    let want: Vec<u8> = []
+    push_u16(mut want, 0)
+    push_u16(mut want, 0)
+    push_u16(mut want, 8080)
+    push_name(mut want, "john.local")
+    assert rec.rdata == want
+    // The A record rides along in additionals, as bonjour sends it.
+    let extra = find_record(pkt.additionals, 1)
+    let want_ip: Vec<u8> = [192u8, 168u8, 1u8, 20u8]
+    assert extra.rdata == want_ip
+}
+
+test "answers txt with app drop" {
+    let bytes = answer_bytes("Drop john._http._tcp.local", 16, 1)
+    let pkt = decode_packet(bytes.view_of()).unwrap_or(empty_packet())
+    let rec = find_record(pkt.answers, 16)
+    let want: Vec<u8> = [8u8]
+    for b in std.bytes.of_str("app=drop") {
+        want.push(b)
+    }
+    assert rec.rdata == want
+}
+
+test "answers ptr for the http service type" {
+    let bytes = answer_bytes("_http._tcp.local", 12, 1)
+    let pkt = decode_packet(bytes.view_of()).unwrap_or(empty_packet())
+    let rec = find_record(pkt.answers, 12)
+    assert rec.rclass == 1
+    let want: Vec<u8> = []
+    push_name(mut want, "Drop john._http._tcp.local")
+    assert rec.rdata == want
+}
+
+test "announcement carries ptr srv txt and a with a live ttl" {
+    let svc = test_service()
+    let bytes = announcement_packet(svc, false)
+    let pkt = decode_packet(bytes.view_of()).unwrap_or(empty_packet())
+    assert pkt.answers.len() == 4
+    assert find_record(pkt.answers, 12).ttl == 120
+    assert find_record(pkt.answers, 33).ttl == 120
+    assert find_record(pkt.answers, 16).ttl == 120
+    assert find_record(pkt.answers, 1).ttl == 120
+}
+
+test "goodbye announcement zeroes every ttl" {
+    let svc = test_service()
+    let bytes = announcement_packet(svc, true)
+    let pkt = decode_packet(bytes.view_of()).unwrap_or(empty_packet())
+    assert pkt.answers.len() == 4
+    for rec in pkt.answers.view_of() {
+        assert rec.ttl == 0
+    }
+}
+
+test "publisher answers a unicast query and stops on cancel" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, drop.mdns.Reuse } {
+        let client_opt: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(client) = client_opt else {
+            assert false
+            return
+        }
+        let poller_opt: Option<std.sys.Poller> = try {
+            .Some(std.sys.Poll.open()?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(poller) = poller_opt else {
+            assert false
+            return
+        }
+        let svc = service_for("testalias", std.sys.Ipv4Addr.LOCALHOST, 18080)
+        let published = publish(svc)
+        let maybe_pub: Option<Publisher> = match published {
+            .Ok(p) => .Some(p),
+            .Err(_) => .None,
+        }
+        let .Some(publisher) = maybe_pub else {
+            assert false
+            return
+        }
+        let source = std.tasks.CancelSource.new()
+        let bound_ok: bool = false
+        let sent_ok: bool = false
+        let registered: bool = false
+        let found: bool = false
+        let multi_ok: bool = false
+        scope {
+        let pub_ch: std.sync.Channel<Publisher> = std.sync.Channel.new(0)
+        let task = move fork { run_publisher_from(pub_ch, source.token()) }
+        let pub_sent: bool = match std.sync.Channel.send(pub_ch, move publisher) {
+            .Ok(()) => true,
+            .Err(.Closed { item }) => {
+                close_publisher(move item)
+                false
+            },
+            .Err(.Full { item }) => {
+                close_publisher(move item)
+                false
+            },
+        }
+        if !pub_sent {
+            assert false
+        }
+        let client_setup = try {
+            Reuse.setup(std.os.BorrowedFd.raw_fd(client.borrow()), std.sys.Ipv4Addr.bits(std.sys.Ipv4Addr.LOCALHOST))?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+        bound_ok = if client_setup {
+            try {
+                std.sys.Net.bind(client, std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 })?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        } else {
+            false
+        }
+        let query = query_for("testalias.local", 1, 1)
+        sent_ok = if bound_ok {
+            try {
+                std.sys.Net.send_to(client, std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_octets([224u8, 0u8, 0u8, 251u8]), port: 5353 }, query.view_of())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        } else {
+            false
+        }
+        registered = try {
+            std.sys.Poll.register_fd(mut poller, client.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        for _attempt in 0..40u64 {
+            if found {
+                break
+            }
+            let events: Vec<std.sys.PollEvent> = []
+            let ready = try {
+                std.sys.Poll.wait(mut poller, mut events, .Some(50000000))?
+            } catch {
+                std.sys.IoError { .. } => 0,
+            }
+            if ready == 0 {
+                continue
+            }
+            let buf = std.bytes.Bytes.new()
+            let want: Vec<u8> = [127u8, 0u8, 0u8, 1u8]
+            let got = try {
+                let _info = std.sys.Net.recv_from(client, mut buf, 4096)?
+                let pkt = decode_packet(buf.view_of()).unwrap_or(empty_packet())
+                let rec = find_record(pkt.answers, 1)
+                rec.name == "testalias.local" && rec.rdata == want
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if got {
+                found = true
+            }
+        }
+        let multi_socket: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match multi_socket {
+            .Some(msock) => {
+                let group_ip = std.sys.Ipv4Addr.from_octets([224u8, 0u8, 0u8, 251u8])
+                let setup_ok = try {
+                    Reuse.setup(std.os.BorrowedFd.raw_fd(msock.borrow()), std.sys.Ipv4Addr.bits(std.sys.Ipv4Addr.LOCALHOST))?
+                    true
+                } catch {
+                    std.os.Errno { .. } => false,
+                }
+                let multi_bound = if setup_ok {
+                    try {
+                        std.sys.Net.bind(msock, std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.UNSPECIFIED, port: 5353 })?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                } else {
+                    false
+                }
+                let multi_joined = if multi_bound {
+                    try {
+                        std.sys.Net.join_multicast_v4(msock, group_ip, std.sys.Ipv4Addr.LOCALHOST)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                } else {
+                    false
+                }
+                let multi_sent = if multi_joined {
+                    try {
+                        std.sys.Net.send_to(msock, std.sys.SocketAddr.V4 { ip: group_ip, port: 5353 }, query.view_of())?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                } else {
+                    false
+                }
+                if multi_sent {
+                    let poller2_opt: Option<std.sys.Poller> = try {
+                        .Some(std.sys.Poll.open()?)
+                    } catch {
+                        std.sys.IoError { .. } => .None,
+                    }
+                    match poller2_opt {
+                        .Some(poller2) => {
+                            let registered2 = try {
+                                std.sys.Poll.register_fd(mut poller2, msock.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false,
+                            }
+                            if registered2 {
+                                for _attempt2 in 0..40u64 {
+                                    if multi_ok {
+                                        break
+                                    }
+                                    let events2: Vec<std.sys.PollEvent> = []
+                                    let ready2 = try {
+                                        std.sys.Poll.wait(mut poller2, mut events2, .Some(50000000))?
+                                    } catch {
+                                        std.sys.IoError { .. } => 0,
+                                    }
+                                    if ready2 == 0 {
+                                        continue
+                                    }
+                                    let buf2 = std.bytes.Bytes.new()
+                                    let want2: Vec<u8> = [127u8, 0u8, 0u8, 1u8]
+                                    let got2 = try {
+                                        let _info2 = std.sys.Net.recv_from(msock, mut buf2, 4096)?
+                                        let pkt2 = decode_packet(buf2.view_of()).unwrap_or(empty_packet())
+                                        let rec2 = find_record(pkt2.answers, 1)
+                                        rec2.name == "testalias.local" && rec2.rdata == want2
+                                    } catch {
+                                        std.sys.IoError { .. } => false,
+                                    }
+                                    if got2 {
+                                        multi_ok = true
+                                    }
+                                }
+                            }
+                            let _closed2 = try {
+                                std.sys.Poll.close(mut poller2)?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false,
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                std.sys.Net.close_quiet(move msock)
+            },
+            .None => {},
+        }
+        source.cancel()
+        let _done: u64 = std.tasks.Task.join_ok(move task)
+        std.sync.Channel.close(pub_ch)
+        std.sync.Channel.close_drain(move pub_ch) { move item => close_publisher(move item) }
+        }
+        std.tasks.CancelSource.close(move source)
+        let _closed = try {
+            std.sys.Poll.close(mut poller)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.sys.Net.close_quiet(move client)
+        assert bound_ok && sent_ok && registered
+        assert found
+        assert multi_ok
+    }
+}
+
+
+test "legacy unicast replies echo the question with plain class and short ttl" {
+    let query = query_for("john.local", 1, 1)
+    let pair = first_reply(query.view_of(), test_service(), 54321) ?? (Vec.new<u8>(), false)
+    assert pair.1 == true
+    let pkt = decode_packet(pair.0.view_of()).unwrap_or(empty_packet())
+    assert pkt.id == 4660
+    assert pkt.questions.len() == 1
+    let q = pkt.questions.get_cloned(0) ?? Question { name: "", labels: [], qtype: 0, qclass: 0 }
+    assert q.name == "john.local"
+    let rec = find_record(pkt.answers, 1)
+    assert rec.rclass == 1
+    assert rec.ttl == 10
+}
+
+test "qu bit replies from the mdns port keep flush class and live ttl" {
+    let query = query_for("john.local", 1, 32769)
+    let pair = first_reply(query.view_of(), test_service(), 5353) ?? (Vec.new<u8>(), false)
+    assert pair.1 == true
+    let pkt = decode_packet(pair.0.view_of()).unwrap_or(empty_packet())
+    assert pkt.questions.len() == 0
+    let rec = find_record(pkt.answers, 1)
+    assert rec.rclass == 32769
+    assert rec.ttl == 120
+}
+
+test "publish rejects aliases whose instance label exceeds 63 bytes" {
+    provide { std.sys.Net.Live, drop.mdns.Reuse } {
+        let long_alias: str = ""
+        for _i in 0..59u64 {
+            long_alias.push("a")
+        }
+        let result = publish(service_for(long_alias, std.sys.Ipv4Addr.LOCALHOST, 8080))
+        let rejected: bool = false
+        match result {
+            .Ok(p) => close_publisher(move p),
+            .Err(_) => rejected = true,
+        }
+        assert rejected
+    }
+}
+
+
+test "legacy echo preserves a dotted label byte for byte" {
+    // Two questions: "a.b.local" (dot inside the first label) plus the
+    // matching "john.local". The echo must keep the dotted label intact.
+    let out: Vec<u8> = []
+    push_u16(mut out, 4660)
+    push_u16(mut out, 0)
+    push_u16(mut out, 2)
+    push_u16(mut out, 0)
+    push_u16(mut out, 0)
+    push_u16(mut out, 0)
+    out.push(3u8)
+    for b in std.bytes.of_str("a.b") {
+        out.push(b)
+    }
+    out.push(5u8)
+    for b in std.bytes.of_str("local") {
+        out.push(b)
+    }
+    out.push(0u8)
+    push_u16(mut out, 1)
+    push_u16(mut out, 1)
+    out.push(4u8)
+    for b in std.bytes.of_str("john") {
+        out.push(b)
+    }
+    out.push(5u8)
+    for b in std.bytes.of_str("local") {
+        out.push(b)
+    }
+    out.push(0u8)
+    push_u16(mut out, 1)
+    push_u16(mut out, 1)
+    let pair = first_reply(out.view_of(), test_service(), 54321) ?? (Vec.new<u8>(), false)
+    assert pair.1 == true
+    let pkt = decode_packet(pair.0.view_of()).unwrap_or(empty_packet())
+    assert pkt.questions.len() == 2
+    assert find_record(pkt.answers, 1).rtype == 1
+    let q = pkt.questions.get_cloned(0) ?? Question { name: "", labels: [], qtype: 0, qclass: 0 }
+    assert q.labels.len() == 2
+    assert (q.labels.get_cloned(0) ?? "") == "a.b"
+    assert (q.labels.get_cloned(1) ?? "") == "local"
+}
+
+test "on link checks the sender against the service prefix" {
+    let svc = Service { alias: "john", address: std.sys.Ipv4Addr.from_octets([192u8, 168u8, 1u8, 20u8]), port: 8080, prefix: 24 }
+    assert on_link(svc, std.sys.Ipv4Addr.from_octets([192u8, 168u8, 1u8, 99u8]))
+    assert !on_link(svc, std.sys.Ipv4Addr.from_octets([192u8, 168u8, 2u8, 20u8]))
+    assert on_link(svc, std.sys.Ipv4Addr.from_octets([192u8, 168u8, 1u8, 20u8]))
+    let host_svc = Service { alias: "john", address: std.sys.Ipv4Addr.LOCALHOST, port: 8080, prefix: 8 }
+    assert on_link(host_svc, std.sys.Ipv4Addr.LOCALHOST)
+    assert !on_link(host_svc, std.sys.Ipv4Addr.from_octets([167u8, 233u8, 37u8, 229u8]))
+    let open_svc = Service { alias: "john", address: std.sys.Ipv4Addr.LOCALHOST, port: 8080, prefix: 0 }
+    assert on_link(open_svc, std.sys.Ipv4Addr.from_octets([8u8, 8u8, 8u8, 8u8]))
+}
+
+
+test "qu bit on an unmatched question keeps the qm answer multicast" {
+    let out: Vec<u8> = []
+    push_u16(mut out, 4660)
+    push_u16(mut out, 0)
+    push_u16(mut out, 2)
+    push_u16(mut out, 0)
+    push_u16(mut out, 0)
+    push_u16(mut out, 0)
+    push_name(mut out, "mary.local")
+    push_u16(mut out, 1)
+    push_u16(mut out, 32769)
+    push_name(mut out, "john.local")
+    push_u16(mut out, 1)
+    push_u16(mut out, 1)
+    let pair = first_reply(out.view_of(), test_service(), 5353) ?? (Vec.new<u8>(), true)
+    assert pair.1 == false
+    let pkt = decode_packet(pair.0.view_of()).unwrap_or(empty_packet())
+    assert find_record(pkt.answers, 1).rtype == 1
+}
+
+
+test "matching qm and qu questions route to separate replies" {
+    let out: Vec<u8> = []
+    push_u16(mut out, 4660)
+    push_u16(mut out, 0)
+    push_u16(mut out, 2)
+    push_u16(mut out, 0)
+    push_u16(mut out, 0)
+    push_u16(mut out, 0)
+    push_name(mut out, "john.local")
+    push_u16(mut out, 1)
+    push_u16(mut out, 1)
+    push_name(mut out, "Drop john._http._tcp.local")
+    push_u16(mut out, 16)
+    push_u16(mut out, 32769)
+    let groups = answer_for(out.view_of(), test_service(), 5353)
+    assert groups.len() == 2
+    let multi: Vec<u8> = []
+    let uni: Vec<u8> = []
+    for g in groups.view_of() {
+        if g.1 {
+            uni = g.0.clone()
+        } else {
+            multi = g.0.clone()
+        }
+    }
+    let multi_pkt = decode_packet(multi.view_of()).unwrap_or(empty_packet())
+    assert find_record(multi_pkt.answers, 1).rtype == 1
+    assert find_record(multi_pkt.answers, 16).rtype == 0
+    let uni_pkt = decode_packet(uni.view_of()).unwrap_or(empty_packet())
+    assert find_record(uni_pkt.answers, 16).rtype == 16
+    assert find_record(uni_pkt.answers, 1).rtype == 0
+}
+
+
+priv fn count_rr(records: Vec<Record>, rtype: u16) -> u64 {
+    let n: u64 = 0
+    for rec in records.view_of() {
+        if rec.rtype == rtype {
+            n += 1
+        }
+    }
+    n
+}
+
+test "overlapping questions do not duplicate records" {
+    let out: Vec<u8> = []
+    push_u16(mut out, 4660)
+    push_u16(mut out, 0)
+    push_u16(mut out, 3)
+    push_u16(mut out, 0)
+    push_u16(mut out, 0)
+    push_u16(mut out, 0)
+    push_name(mut out, "john.local")
+    push_u16(mut out, 1)
+    push_u16(mut out, 1)
+    push_name(mut out, "Drop john._http._tcp.local")
+    push_u16(mut out, 33)
+    push_u16(mut out, 1)
+    push_name(mut out, "john.local")
+    push_u16(mut out, 1)
+    push_u16(mut out, 1)
+    let groups = answer_for(out.view_of(), test_service(), 5353)
+    assert groups.len() == 1
+    let pair = groups.get_cloned(0) ?? (Vec.new<u8>(), true)
+    assert pair.1 == false
+    let pkt = decode_packet(pair.0.view_of()).unwrap_or(empty_packet())
+    assert count_rr(pkt.answers, 1) == 1
+    assert count_rr(pkt.answers, 33) == 1
+    assert count_rr(pkt.additionals, 1) == 0
+}
+
+test "decode rejects counts beyond the packet" {
+    // ANCOUNT says 1 but no record bytes follow the question.
+    let out: Vec<u8> = query_for("john.local", 1, 1)
+    let patched = patched_byte(out, 7, 1u8)
+    assert decode_packet(patched.view_of()).is_none()
+}

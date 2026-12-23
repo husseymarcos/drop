@@ -92,5 +92,5 @@ jobs:
         with:
           bun-version: latest
 
-      - name: Contract tests (sending and receive)
-        run: DROP_BIN="$PWD/blood/drop" bun test tests/contract/cli.test.ts tests/contract/download.test.ts tests/contract/folder.test.ts tests/contract/lifecycle.test.ts tests/contract/receive.test.ts
+      - name: Contract tests (sending, receive and alias)
+        run: DROP_BIN="$PWD/blood/drop" bun test tests/contract/cli.test.ts tests/contract/download.test.ts tests/contract/folder.test.ts tests/contract/lifecycle.test.ts tests/contract/receive.test.ts tests/contract/alias.test.ts
