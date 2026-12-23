@@ -6,9 +6,10 @@ The Blood `drop` binary is built and published by
 superseding the "wait" recommendation in `docs/blood-rewrite.md` (#34), is
 recorded on #17.
 
-Until the cutover below, this workflow lives on the `blood-rewrite` branch
-and the Bun workflow (`.github/workflows/release.yml`) remains the release
-path for `main`. Nothing here changes `src/` behavior.
+The cutover below merged `blood-rewrite` into `main`, retired the Bun
+release workflow (`.github/workflows/release.yml` deleted), and retargeted
+`.github/workflows/blood.yml` to `main`; this workflow is the release path
+for `main`. Nothing here changes `src/` behavior.
 
 ## Triggers
 
@@ -32,7 +33,9 @@ proven before cutover:
   For a suffixed prerelease tag its tag-matches-`package.json` check
   fails and it publishes nothing — one expected red run, no Bun release.
   The only tag that must never be pushed before cutover is an exact
-  `v<version>` stable tag, which would publish a Bun release.
+  `v<version>` stable tag, which would publish a Bun release. (Pre-cutover
+  window: the cutover retired `release.yml`, so post-cutover only this
+  workflow fires on tags.)
 
 ## Versioning
 
@@ -183,12 +186,14 @@ not retire the Bun release path. The maintainer cutover is:
 
 1. Merge `blood-rewrite` into `main`. The branch is additive (`blood/`,
    docs, workflows); `src/` is untouched, so conflicts should be limited
-   to the workflow files.
+   to the workflow files. (Done by the cutover PR.)
 2. In the same cutover change, retire or replace
    `.github/workflows/release.yml` on `main`. Blocker to handle here:
    both workflows trigger on `v*` tag pushes, so until the Bun workflow
    is removed, one tag would publish two different binaries under the
    same asset names. Retarget `blood.yml` to `main` in the same change.
+   (Done in the same cutover change: `release.yml` deleted,
+   `blood.yml` triggers retargeted to `main`.)
 3. Land the `install.sh` update (#54) — or explicitly accept the
    failure window below — *before* the first stable Blood tag. The
    moment a Blood release becomes GitHub's Latest stable release, the
